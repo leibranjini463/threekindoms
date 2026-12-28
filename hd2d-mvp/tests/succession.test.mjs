@@ -154,6 +154,11 @@ test('on screen: a player whose ruler is taken is told so, then chooses the heir
   const stop = closeMessages(page), notice = said(page, '继承了大业');
   let r, text;
   try {
+    await page.locator('.otable-wrap tr[data-id]').first().waitFor({ timeout: 15000 });
+    // an heir must be chosen: no 取消, and Esc leaves the window up
+    assert.equal(await page.locator('.modal:has(.otable-wrap) .foot').count(), 0, 'no 取消');
+    await page.keyboard.press('Escape'); await page.waitForTimeout(200);
+    assert.equal(await page.locator('.otable-wrap').count(), 1, 'Esc does not close it');
     await page.locator('.otable-wrap tr[data-id]').first().click({ timeout: 15000 });
     text = await notice; r = await done;
   } finally { stop(); }
@@ -176,24 +181,4 @@ test('on screen: a fallen house\'s next officer comes to the player naming the l
   } finally { stop(); }
   assert.ok(text.includes(`${r.next}追随旧主${r.old}`) && text.includes('加入我军'), `notice: ${text}`);
   assert.deepEqual(page.errors, []);
-});
-
-test('on screen: the standard in an AI war bears the new ruler\'s surname', async () => {
-  const page = await game.open();
-  await newCampaign(page, '刘备');
-  const stop = closeMessages(page);
-  try {
-    await killRuler(page, 2);
-  } finally { stop(); }
-  const r = await page.evaluate(() => {
-    const { g, G, strategy } = window.__game, f = 2, seen = [];
-    const fill = CanvasRenderingContext2D.prototype.fillText;
-    CanvasRenderingContext2D.prototype.fillText = function (s, ...a) { seen.push(s); return fill.call(this, s, ...a); };
-    const city = g.cities.find((c) => c.faction === f).id;
-    const show = strategy.aiWar({ from: null, to: city, att: f, def: 1, attName: G.factionName(g, f), defName: G.factionName(g, 1) });
-    CanvasRenderingContext2D.prototype.fillText = fill;
-    show?.dispose?.();
-    return { seen, heir: G.factionName(g, f) };
-  });
-  assert.ok(r.seen.includes(r.heir[0]), `drawn ${r.seen} for ${r.heir}`);
 });

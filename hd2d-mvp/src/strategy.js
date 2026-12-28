@@ -1,6 +1,7 @@
 // 战略地图 diorama in the war map's HD-2D style: the landscape (src/worldmap.js) with the 30 ROM cities on their
 // real Eastern Han seats (src/china.js, checked by tools/check_geo.mjs) and the 64 roads, coloured from the live
 // game state.
+import { viewport } from './viewport.js';
 import * as THREE from 'three';
 // Keep shared texture modules in their original evaluation order.
 import './fx.js';
@@ -19,7 +20,6 @@ import { createStrategySky } from './strategysky.js';
 import { createStrategyMarks } from './strategymarks.js';
 import { createStrategyWar } from './strategywar.js';
 import { zh } from './lang.js'; // 繁體: text shown through CSS attr() is not reached by lang.js's patches
-export { COMPOUND, surnameOf, paintBanner } from './strategywar.js';
 
 // A world-depth band keeps the playable neighbourhood sharp at any zoom; low tilt retains a soft far rim.
 const DOF_BAND = [6.5, 0.16], DOF_RAMP = [9, 0.08], DOF_STRENGTH = [0.95, 0.9], DOF_FAR = [1, 0.4], DOF_NEAR = [0.7, -0.2];
@@ -129,14 +129,15 @@ export function createStrategy(ctx) {
   setSeason(2, true); // the title screen opens on 季春
 
   const territoryAttention = () => world.setTerritoryFocus?.(!!candidates || war.active);
-  const war = createStrategyWar({ scene, sand, cityPos, pathOf, groundY, colorOf, frame, focusCity: (cid) => focusCity(cid),
-    clashFocus: (mid) => { goal.target.set(mid.x, mid.y * 0.5 + 0.4, mid.z + 0.5); goal.dist = 16; },
-    attention: territoryAttention, addPulse: visualMarks.addPulse, pulseCount: visualMarks.pulseCount });
+  const war = createStrategyWar({ frame, focusCity: (cid) => focusCity(cid), attention: territoryAttention });
   // Ease the view so all these cities are on screen, looking at their middle.
   function frame(cids) {
     const ps = cids.map((c) => cityPos[c]), cx = ps.reduce((a, p) => a + p.x, 0) / ps.length, cz = ps.reduce((a, p) => a + p.z, 0) / ps.length;
     const spread = Math.max(...ps.map((p) => Math.hypot(p.x - cx, p.z - cz)));
-    goal.target.set(cx, 0.2, cz + 0.6); goal.dist = Math.min(ZOOM[1], Math.max(20, spread * 4.2 + 12));
+    // Under a top strip (the phone's bar, a map pick's picker; lift() centres the view in what is left) the cities have only the
+    // rest of the window's height, so the camera stands that much further back (D203: a wide pick ran up under the picker).
+    const top = ctx.hudTop?.() ?? 0, h = viewport.height, room = top > 0 && h > top * 2 ? h / (h - top) : 1;
+    goal.target.set(cx, 0.2, cz + 0.6); goal.dist = Math.min(ZOOM[1], Math.max(20, spread * 4.2 + 12) * room);
   }
   const focusCity = (cid) => goal.target.set(cityPos[cid].x, cityPos[cid].y * 0.5, cityPos[cid].z + 1);
   // How far a drag, the keys or a nudge may take the point looked at: a little past the outermost cities, never off over the empty table.
@@ -150,7 +151,7 @@ export function createStrategy(ctx) {
   const liftV = new THREE.Vector3();
   let liftNow = 0; // eased in update(), so the bar coming and going (欣赏模式, a war) glides rather than jumps
   const lift = (cam, dist, top = ctx.hudTop?.() ?? 0) => {
-    const h = ctx.renderer?.domElement.clientHeight || innerHeight;
+    const h = viewport.height;
     if (top > 0 && h > 0) cam.position.addScaledVector(liftV.set(0, 1, 0).applyQuaternion(cam.quaternion), (top / 2) * (2 * dist * Math.tan((cam.fov * Math.PI) / 360)) / h);
   };
   const atRest = () => {
@@ -177,9 +178,12 @@ export function createStrategy(ctx) {
     announce(cid, text, color, ms) {
       for (const d of [0, 0.45, 0.9]) { this.pulse(cid, color); visualMarks.lastPulse().userData.t0 = time + d; }
       const el = marks[cid].el; clearTimeout(el.newsT);
+      el.classList.remove('news'); void el.offsetWidth; // a badge already up (守城 → 守住) blinks again for its news
       el.dataset.news = zh(text); el.style.setProperty('--news', color); el.classList.add('news');
       el.newsT = setTimeout(() => el.classList.remove('news'), ms);
     },
+    // Take a city's badge down before its time (an AI war's 出兵 / 守城 as the outcome comes, or the show skipped).
+    unannounce(cid) { const el = marks[cid]?.el; if (!el) return; clearTimeout(el.newsT); el.classList.remove('news'); },
     // Point at a city from outside the map (e.g. while a city list is hovered) without changing the selection.
     highlight(cid) {
       visualMarks.hover(cid);
@@ -246,7 +250,7 @@ export function createStrategy(ctx) {
     hover(ndc) { const c = pick(ndc); hoverCity(c ? c.id : null); return c; },
     // The gamepad's cursor (app.js): a city lit by id, and where it stands on screen (CSS px; off: behind the eye).
     hoverId(cid) { hoverCity(cid); return cid == null ? null : data.cities[cid]; },
-    screenOfCity(id) { camera.updateMatrixWorld(); const v = tmpV.copy(cityPos[id]).project(camera); return { x: (v.x + 1) / 2 * innerWidth, y: (1 - v.y) / 2 * innerHeight, off: v.z > 1 }; },
+    screenOfCity(id) { camera.updateMatrixWorld(); const v = tmpV.copy(cityPos[id]).project(camera); return { x: (v.x + 1) / 2 * viewport.width, y: (1 - v.y) / 2 * viewport.height, off: v.z > 1 }; },
     // 道路 overview on or off (T15); with it every tag stays solid and full.
     roads(on) { roadLayer.roads(on); },
     get roadsOn() { return roadLayer.roadsOn; },
@@ -269,17 +273,17 @@ export function createStrategy(ctx) {
     // A left drag (app.js, D52 猫污染@devblog): the ground under the pointer goes with it, at once (the view and its goal move together;
     // a glide toward a city that was under way carries on from there). dy is foreshortened by the tilt, as the war map's slide.
     slide(dx, dy) {
-      const k = 2 * view.dist * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) / innerHeight;
+      const k = 2 * view.dist * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) / viewport.height;
       const was = goal.target.clone(); this.pan(-dx * k, -dy * k / Math.sin(pitchOf()));
       view.target.add(was.sub(goal.target).negate());
     },
     // Where a city will stand on screen once the view settles (CSS px), and the least change of the point looked at that moves it
     // (sx, sy) px from there, at the same turn, tilt and distance (app.js keeps a city the mouse picked clear of the HUD, D53).
     tagOf: (id) => marks[id]?.el,
-    screenAtRest(id) { const v = restV.copy(cityPos[id]).project(atRest()); return { x: (v.x + 1) / 2 * innerWidth, y: (1 - v.y) / 2 * innerHeight, off: v.z > 1 }; },
+    screenAtRest(id) { const v = restV.copy(cityPos[id]).project(atRest()); return { x: (v.x + 1) / 2 * viewport.width, y: (1 - v.y) / 2 * viewport.height, off: v.z > 1 }; },
     nudge(id, sx, sy) {
       const p = this.screenAtRest(id), cam = atRest(), c = cityPos[id];
-      restRay.setFromCamera({ x: (p.x + sx) / innerWidth * 2 - 1, y: 1 - (p.y + sy) / innerHeight * 2 }, cam);
+      restRay.setFromCamera({ x: (p.x + sx) / viewport.width * 2 - 1, y: 1 - (p.y + sy) / viewport.height * 2 }, cam);
       const { origin: o, direction: d } = restRay.ray; if (Math.abs(d.y) < 1e-4) return;
       // Where the ray through the new spot meets the city's height: the view moves by the city's distance from there.
       const t = (c.y - o.y) / d.y; goal.target.x += c.x - (o.x + d.x * t); goal.target.z += c.z - (o.z + d.z * t); onBoard(goal.target);

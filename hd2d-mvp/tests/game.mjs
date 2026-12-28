@@ -2,8 +2,12 @@
 // (tools/headless.mjs), one per test file. Tests drive the game through window.__game, as the capture tools do.
 //   node hd2d-mvp/tools/run_all_tests.mjs   (all, in lanes)     node --test hd2d-mvp/tests/pace.test.mjs   (one file)
 // Needs python3, Playwright (global @playwright/mcp works) and hd2d-mvp/desktop/node_modules (see tools/serve.py).
+// On Windows: set PYTHON to a real python.exe (the python3 on PATH there is the Store stub, which starts and serves nothing)
+// and NODE_PATH to the global node_modules that holds playwright (docs/dev/pitfalls, 测试与工具).
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:net';
+import { readFileSync, existsSync } from 'node:fs';
+import { crc32, deflateRawSync } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { launchChrome } from '../tools/headless.mjs';
 
@@ -18,7 +22,7 @@ const freePort = () => new Promise((resolve, reject) => {
 // that boot too (stored settings, network routes, listeners).
 export async function startGame({ width = 1280, height = 800 } = {}) {
   const port = await freePort(), url = `http://localhost:${port}/hd2d-mvp/?mute`;
-  const server = spawn('python3', ['hd2d-mvp/tools/serve.py', String(port)], { cwd: ROOT, stdio: 'ignore' });
+  const server = spawn(process.env.PYTHON || 'python3', ['hd2d-mvp/tools/serve.py', String(port)], { cwd: ROOT, stdio: 'ignore' });
   for (let i = 0; ; i++) {
     try { if ((await fetch(url)).ok) break; } catch {}
     if (i > 100) { server.kill(); throw new Error(`dev server did not start on ${port}`); }
@@ -46,6 +50,19 @@ export async function startGame({ width = 1280, height = 800 } = {}) {
     },
     async close() { process.off('SIGTERM', onTerm); process.off('SIGINT', onInt); await browser.close().catch(() => {}); server.kill(); },
   };
+}
+
+// Record music, phrases and effects in call order while the muted audio engine still handles each one.
+export async function trackAudio(page) {
+  await page.evaluate(() => {
+    const { audio } = window.__game;
+    window.__audioCalls = [];
+    for (const method of ['sfx', 'cue', 'playBgm']) {
+      const play = audio[method].bind(audio);
+      audio[method] = (key, ...args) => { window.__audioCalls.push(key); return play(key, ...args); };
+    }
+  });
+  return () => page.evaluate(() => window.__audioCalls.slice());
 }
 
 // A page's clock that a test can run faster (open(…, { clock: true }), then timeScale(page, k)): performance.now,
@@ -82,6 +99,12 @@ export async function warRest(page, { jump = false } = {}) {
   await page.waitForFunction(() => window.__game.war.viewState().still, null, { timeout: 20000 });
 }
 
+// Once the strategy view is still, wait for draw() to finish replacing the transformed frame.
+export async function waitForStrategyFrame(page) {
+  const rebuilt = await page.waitForFunction(() => window.__game.strategy.flatDebug?.()?.fastPath !== true, null, { timeout: 20000 });
+  await rebuilt.dispose();
+}
+
 // Starts a new campaign as `ruler` on LEVEL 1, as a player would, and waits for the player's first turn: the
 // factions before the player's take their turns first, and a test must not run alongside them. Their 「战略中」
 // plaques are clicked away as they come, as a player may (a click or Enter ends one, src/app.js io.aiTurn), so
@@ -106,6 +129,15 @@ export async function skipIntro(page) {
   throw new Error('the title opening did not end');
 }
 
+// A test data pack, tools/fixtures/packs/<id>, served as mods/<id>/ through the context's routes (core/pack.js readPack):
+// pack.json, its data files and its locales/<locale>.json; a file the pack does not have is a 404, as from a static server.
+export function fixturePack(ctx, id) {
+  const dir = new URL(`../tools/fixtures/packs/${id}/`, import.meta.url), at = new RegExp(`/mods/${id}/((?:locales/)?[A-Za-z-]+\\.json)$`);
+  return ctx.route(at, (r) => {
+    const f = new URL(r.request().url().match(at)[1], dir);
+    return existsSync(f) ? r.fulfill({ path: fileURLToPath(f), contentType: 'application/json' }) : r.fulfill({ status: 404 });
+  });
+}
 // The campaign on this page as a save record, to start later pages on the same turn without replaying it.
 export const saveCampaign = (page) => page.evaluate(() => { const { g, G } = window.__game; G.save(g, 1); return localStorage.getItem('haou-hd2d-save:1'); });
 
@@ -148,4 +180,40 @@ export const cmdRow = (page, act) => page.locator('.dock .acts .cmd', { has: pag
 export async function cmd(page, tab, act, sub) {
   await openCmds(page, tab); await cmdRow(page, act).click();
   if (sub) await page.locator(`.shade .cities .btn[data-k="${sub}"]`).click();
+}
+
+// A 旧版立绘包 (src/artset.js, tools/build_classic_art_pack.mjs) to import in a test: a zip Buffer with every officer but
+// CLASSIC_LEFT_OUT (one drawn after the pack was made), one small WebP standing in for every picture. faces: the mood list to
+// give; drop: paths inside classic-art/ to leave out of the zip though listed (a pack unzipped in part); put: more files
+// ({ path inside the zip: Buffer or string }); top: the folder the pack is in.
+export const CLASSIC_LEFT_OUT = 5;
+export function classicPackFiles({ faces, drop = [], put = {}, top = 'classic-art/' } = {}) {
+  const mvp = fileURLToPath(new URL('..', import.meta.url));
+  const ids = JSON.parse(readFileSync(`${mvp}data/game-data.json`, 'utf8')).officers.map((o) => String(o.id)).filter((id) => id !== String(CLASSIC_LEFT_OUT));
+  faces ??= ids.flatMap((id) => ['calm', 'angry', 'joy', 'grief'].map((m) => `${id}-${m}`));
+  const pic = readFileSync(`${mvp}assets/ai/icon/equip/5.webp`);
+  const files = { 'pack.json': JSON.stringify({ name: '旧版立绘', version: '0.4.4' }), 'portraits/index.json': JSON.stringify(ids),
+    'faces/index.json': JSON.stringify(faces), 'halfbody/index.json': JSON.stringify(ids) };
+  for (const id of ids) { files[`portraits/${id}.webp`] = pic; files[`halfbody/${id}.webp`] = pic; }
+  for (const k of faces) files[`faces/${k}.webp`] = pic;
+  for (const d of drop) delete files[d];
+  const out = Object.fromEntries(Object.entries(files).map(([k, v]) => [`${top}${k}`, Buffer.from(v)]));
+  for (const [k, v] of Object.entries(put)) out[k] = Buffer.from(v);
+  return out;
+}
+// The files as a zip (deflated, as tools/build_classic_art_pack.mjs makes it).
+export function zipOf(files) {
+  const local = [], dir = [];
+  let at = 0;
+  for (const [name, data] of Object.entries(files)) {
+    const n = Buffer.from(name), z = deflateRawSync(data), crc = crc32(data);
+    const head = Buffer.alloc(30); head.writeUInt32LE(0x04034b50, 0); head.writeUInt16LE(20, 4); head.writeUInt16LE(0x800, 6); head.writeUInt16LE(8, 8);
+    head.writeUInt32LE(crc, 14); head.writeUInt32LE(z.length, 18); head.writeUInt32LE(data.length, 22); head.writeUInt16LE(n.length, 26);
+    const c = Buffer.alloc(46); c.writeUInt32LE(0x02014b50, 0); c.writeUInt16LE(20, 4); c.writeUInt16LE(20, 6); c.writeUInt16LE(0x800, 8); c.writeUInt16LE(8, 10);
+    c.writeUInt32LE(crc, 16); c.writeUInt32LE(z.length, 20); c.writeUInt32LE(data.length, 24); c.writeUInt16LE(n.length, 28); c.writeUInt32LE(at, 42);
+    local.push(head, n, z); dir.push(c, n); at += 30 + n.length + z.length;
+  }
+  const d = Buffer.concat(dir), end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0); end.writeUInt16LE(dir.length / 2, 8); end.writeUInt16LE(dir.length / 2, 10); end.writeUInt32LE(d.length, 12); end.writeUInt32LE(at, 16);
+  return Buffer.concat([...local, d, end]);
 }

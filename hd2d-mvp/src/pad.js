@@ -7,6 +7,16 @@
 // Buttons by place, whatever the label (the Gamepad API's standard mapping): a bottom, b right, x left, y top, lb rb lt rt,
 // view (Back / Share / −), start (Menu / Options / +), l3 r3 (stick clicks). Confirm is the bottom button and cancel the right one,
 // unless the player sets 确定键 to the right one (the Nintendo habit, the default for a Nintendo pad): then a and b trade places.
+//
+// Android (the APK's WebView, Chrome): a pad Chromium has no table for comes with mapping '' and its buttons in the standard
+// slots by Android's key codes, BUTTON_A at 0 … BUTTON_Y at 3. Those follow the label, not the place: an Xbox-labelled pad puts
+// A at the bottom (the standard), but a handheld printed the Nintendo way (AYN Odin 2: A right, B bottom, X top, Y left) sends
+// BUTTON_A from the right. Measured on an Odin 2, WebView 101 (docs/安卓掌机手柄_2026-11-28.md): 17 buttons, 4 axes, every
+// other button and both sticks where the standard has them, no vibration, and no key events leak to the page. Such a pad is
+// taken (labelled), and with 面键 A在右 (the default for a pad in NINTENDO_LABELLED, the player's choice in 系统 → 手柄
+// otherwise) its four face buttons are put back by place and it counts as a Nintendo pad.
+
+import { t } from './core/i18n.js';
 
 const STD = ['a', 'b', 'x', 'y', 'lb', 'rb', 'lt', 'rt', 'view', 'start', 'l3', 'r3', 'up', 'down', 'left', 'right', 'home'];
 const DIRS = { up: [0, -1], down: [0, 1], left: [-1, 0], right: [1, 0] };
@@ -16,11 +26,19 @@ const STICK_ON = 0.5, STICK_OFF = 0.35; // the left stick as a direction: past S
 const LOOK_DEAD = 0.18; // the right stick's dead zone (radial), rescaled to 0…1 past it
 
 const store = { get: (k) => { try { return localStorage.getItem(k); } catch { return null; } }, set: (k, v) => { try { localStorage.setItem(k, v); } catch {} } };
-const CONFIRM_KEY = 'hd2d-pad-confirm';
+const CONFIRM_KEY = 'hd2d-pad-confirm', FACE_KEY = 'hd2d-pad-face';
+const ANDROID = /\bAndroid\b/.test(globalThis.navigator?.userAgent ?? '');
+// A pad without the standard mapping that is still laid out as one (Chromium on Android); elsewhere such a pad's buttons come
+// in its own HID order, and it is left alone as before.
+export const labelled = (p) => !!p && p.mapping === '' && ANDROID && p.buttons.length >= 17 && p.axes.length >= 4;
+const usable = (p) => !!p && (p.mapping === 'standard' || labelled(p));
+// Labelled pads printed the Nintendo way, by their id: A sends from the right.
+const NINTENDO_LABELLED = /odin controller|vendor: 2020 product: 0111/i;
 
 // The family by the pad's id string (vendor ids as Chromium reports them on macOS and Windows).
 export function familyOf(id = '') {
   const s = id.toLowerCase();
+  if (NINTENDO_LABELLED.test(s)) return 'nintendo'; // before the rest: the AYN Odin 2's built-in pad
   if (/045e|xbox|xinput/.test(s)) return 'xbox'; // before the rest: an Xbox pad calls itself a "Wireless Controller" too
   if (/057e|nintendo|pro controller|joy-con/.test(s)) return 'nintendo';
   if (/054c|playstation|dualsense|dualshock|wireless controller/.test(s)) return 'ps';
@@ -28,10 +46,11 @@ export function familyOf(id = '') {
 }
 
 // The labels by place (bottom, right, left, top, …) on each family's pads; the glyph of a logical button is the label of the
-// physical one that does it (with 确定键 on the right, confirm shows the right button's label).
+// physical one that does it (with 确定键 on the right, confirm shows the right button's label). A PlayStation pad's
+// Create and Options are words, in the player's language (controls.glyph.*).
 const LABELS = {
   xbox: { south: 'A', east: 'B', west: 'X', north: 'Y', lb: 'LB', rb: 'RB', lt: 'LT', rt: 'RT', view: '⧉', start: '≡', l3: 'L3', r3: 'R3' },
-  ps: { south: '✕', east: '○', west: '□', north: '△', lb: 'L1', rb: 'R1', lt: 'L2', rt: 'R2', view: '创建', start: '选项', l3: 'L3', r3: 'R3' },
+  ps: { south: '✕', east: '○', west: '□', north: '△', lb: 'L1', rb: 'R1', lt: 'L2', rt: 'R2', get view() { return t('controls.glyph.ps_create'); }, get start() { return t('controls.glyph.ps_options'); }, l3: 'L3', r3: 'R3' },
   nintendo: { south: 'B', east: 'A', west: 'Y', north: 'X', lb: 'L', rb: 'R', lt: 'ZL', rt: 'ZR', view: '−', start: '+', l3: 'L3', r3: 'R3' },
 };
 export const glyphOf = (family, east, k) => { const L = LABELS[family] ?? LABELS.xbox; return { a: east ? L.east : L.south, b: east ? L.south : L.east, x: L.west, y: L.north }[k] ?? L[k]; };
@@ -63,6 +82,11 @@ export function createPad({ onButton, onDir, onLook, onFrame, onActivate, onMous
   const stale = {}; let settle = false, live = false; // buttons still down from before the window came back or the pad was found again: not presses
   let lastRumble = 0, dirKey = null, dirNext = 0, stickOn = false, family = 'xbox', active = false, seen = false, raf = 0, last = 0;
   let confirm = store.get(CONFIRM_KEY); // 'south' | 'east' | null (null: by the pad's family)
+  let face = store.get(FACE_KEY); // a labelled pad's A: 'east' (Nintendo print) | 'south' | null (null: NINTENDO_LABELLED)
+  let labelledPad = null; // the newest pad's id when it is a labelled one
+  const faceEast = (id) => (face ? face === 'east' : NINTENDO_LABELLED.test(id));
+  // A labelled pad printed the Nintendo way, put back by place: A (0, on the right) ↔ B (1, at the bottom), X (2, on top) ↔ Y (3, on the left).
+  const SWAP = [1, 0, 3, 2];
   const body = document.body;
 
   const setInput = (kind, event) => {
@@ -75,7 +99,7 @@ export function createPad({ onButton, onDir, onLook, onFrame, onActivate, onMous
   addEventListener('pointermove', (e) => { if (e.isTrusted && (e.movementX || e.movementY) && body.dataset.input !== 'mouse') { active = false; setInput('mouse', e); } }, true);
   addEventListener('pointerdown', (e) => { if (e.isTrusted) { active = false; setInput('mouse', e); } }, true);
   addEventListener('keydown', (e) => { if (e.isTrusted && !e.fromPad) { active = false; setInput('key'); } }, true);
-  addEventListener('gamepadconnected', (e) => { if (e.gamepad.mapping === 'standard') start(); });
+  addEventListener('gamepadconnected', (e) => { if (usable(e.gamepad)) start(); });
   // Everything held is let go (its release told, so a view held open closes), and whatever is still down when the pad is read
   // next is not a new press: the window going away, or the pad itself (unplugged, its battery out).
   const drop = () => { for (const k of STD) { if (down[k] && !(k in DIRS)) onButton(k, 'release'); down[k] = false; held[k] = false; } dirKey = null; stickOn = false; settle = true; };
@@ -86,13 +110,18 @@ export function createPad({ onButton, onDir, onLook, onFrame, onActivate, onMous
   const nameOf = (i) => { const n = STD[i]; if (!east()) return n; return n === 'a' ? 'b' : n === 'b' ? 'a' : n; };
 
   function read() {
-    const pads = [...(navigator.getGamepads?.() ?? [])].filter((p) => p && p.connected && p.mapping === 'standard');
+    const pads = [...(navigator.getGamepads?.() ?? [])].filter((p) => p && p.connected && usable(p));
     if (!pads.length) return null;
     // Every pad at once: the newest one names the family.
     const p = pads.reduce((a, b) => (b.timestamp > a.timestamp ? b : a));
-    if (familyOf(p.id) !== family) { family = familyOf(p.id); paintGlyphs(family, east()); }
+    labelledPad = labelled(p) ? p.id : null;
+    const fam = labelledPad ? (faceEast(p.id) ? 'nintendo' : familyOf(p.id) === 'nintendo' ? 'xbox' : familyOf(p.id)) : familyOf(p.id);
+    if (fam !== family) { family = fam; paintGlyphs(family, east()); }
     const btn = {};
-    for (const q of pads) q.buttons.forEach((b, i) => { if (i < STD.length) { const n = nameOf(i); btn[n] = btn[n] || b.pressed || b.value > 0.5; } });
+    for (const q of pads) {
+      const swap = labelled(q) && faceEast(q.id);
+      q.buttons.forEach((b, j) => { const i = swap && j < 4 ? SWAP[j] : j; if (i < STD.length) { const n = nameOf(i); btn[n] = btn[n] || b.pressed || b.value > 0.5; } });
+    }
     const ax = (k) => pads.reduce((a, q) => (Math.abs(q.axes[k] ?? 0) > Math.abs(a) ? q.axes[k] : a), 0);
     return { btn, lx: ax(0), ly: ax(1), rx: ax(2), ry: ax(3) };
   }
@@ -140,7 +169,7 @@ export function createPad({ onButton, onDir, onLook, onFrame, onActivate, onMous
   function start() { if (!raf) raf = requestAnimationFrame(frame); }
   paintGlyphs(family, east());
   // Chromium lists a pad only after it is used on the page; one already used in an earlier page is there at once.
-  if ([...(navigator.getGamepads?.() ?? [])].some((p) => p?.mapping === 'standard')) start();
+  if ([...(navigator.getGamepads?.() ?? [])].some(usable)) start();
 
   return {
     get active() { return active && body.dataset.input === 'pad'; },
@@ -154,6 +183,13 @@ export function createPad({ onButton, onDir, onLook, onFrame, onActivate, onMous
       confirm = v;
       store.set(CONFIRM_KEY, v);
       paintGlyphs(family, east());
+    },
+    // 面键 (a labelled pad only, null otherwise): where its A is, 'east' (A右, the Nintendo print) or 'south' (A下).
+    get face() { return labelledPad ? (faceEast(labelledPad) ? 'east' : 'south') : null; },
+    setFace(v) {
+      if (down.a || down.b || down.x || down.y) stale.a = stale.b = stale.x = stale.y = true;
+      face = v;
+      store.set(FACE_KEY, v);
     },
     isDown: (k) => !!down[k],
     // A short buzz (strength 0…1), at most one every 70 ms while a shake goes on; only while the pad is in use.
@@ -188,13 +224,16 @@ export function focusFirst(zone) { const el = firstIn(zone); el?.focus({ prevent
 
 // The nearest control of the zone that lies that way from the focused one, as a television menu walks: along the direction
 // first, across it counted double, and one that overlaps the focused one across the direction wins over one that does not.
+// Left and right keep to the row (feedback D210, 路边@devblog): while anything ahead shares a line with the focused control, only
+// those count, however near a control of the next row is (the 人物志's 武 heading under its chips, 搜索's 取消 under 最多); off
+// the row's end the walk goes on to the nearest beyond it, as before (the roster above the command menu, D62).
 export function walk(zone, dx, dy) {
   const from = document.activeElement;
   if (!zone.contains(from) || !isControl(from)) return focusFirst(zone);
   const a = from.getBoundingClientRect(), all = focusables(zone).filter((el) => el !== from);
   // Four ways for a menu (a diagonal is taken by its larger arm, the vertical one on a tie).
   if (dx && dy) dx = 0;
-  let best = null, bestScore = Infinity;
+  let best = null, bestScore = Infinity, bestRow = false;
   for (const el of all) {
     const b = el.getBoundingClientRect();
     const gap = dx > 0 ? b.left - a.right : dx < 0 ? a.left - b.right : dy > 0 ? b.top - a.bottom : a.top - b.bottom;
@@ -203,8 +242,9 @@ export function walk(zone, dx, dy) {
     if (!ahead) continue;
     const across = dx ? Math.max(0, Math.max(a.top, b.top) - Math.min(a.bottom, b.bottom)) : Math.max(0, Math.max(a.left, b.left) - Math.min(a.right, b.right));
     const overlap = dx ? Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 0 : Math.min(a.right, b.right) - Math.max(a.left, b.left) > 0;
-    const score = Math.max(0, gap) + across * 2 + (overlap ? 0 : 40);
-    if (score < bestScore) { bestScore = score; best = el; }
+    const score = Math.max(0, gap) + across * 2 + (overlap ? 0 : 40), row = !!dx && overlap;
+    if (bestRow && !row) continue;
+    if ((row && !bestRow) || score < bestScore) { bestScore = score; best = el; bestRow = row; }
   }
   best?.focus();
   return best;

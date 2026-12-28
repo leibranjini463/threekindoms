@@ -41,8 +41,9 @@ const out = argOf('--out') ? resolve(argOf('--out')) : join(here, 'app');
 const MOBILE = process.argv.includes('--mobile');
 const mods = join(here, 'node_modules');
 
-// Generator inputs and editor-only material that the game never loads, and the dropped generated score (新编, assets/audio/bgm-*).
-const SKIP = [/(^|\/)source(\/|$)/, /^assets\/ai\/title-source/, /^assets\/audio\/(original|remix)\//, /^assets\/audio\/generated\.json$/, /^assets\/audio\/bgm-[^/]+\.mp3$/, /(^|\/)\.DS_Store$/];
+// Generator inputs and editor-only material that the game never loads, the dropped generated score (新编, assets/audio/bgm-*), the
+// retired waist-up set (assets/ai/halfbody/, src/ui.js figure) and the 铁线工笔 working set, published into portraits/ and faces/.
+const SKIP = [/(^|\/)source(\/|$)/, /^assets\/ai\/title-source/, /^assets\/ai\/halfbody\//, /^assets\/ai\/portraits-v2\//, /^assets\/audio\/(original|remix)\//, /^assets\/audio\/generated\.json$/, /^assets\/audio\/bgm-[^/]+\.mp3$/, /(^|\/)\.DS_Store$/];
 const KEEP = [/^index\.html$/, /^save-editor\.html$/, /^src\//, /^data\//, /^mods\//, /^assets\//]; // mods/: the data packs shipped with the game (core/pack.js)
 // An extension region of the 战略地图 ships only once it is open to packs (listed in its regions/index.json): until then no pack can
 // declare it, and its pictures would only weigh the package (docs/战略地图数据包_交接_2026-11-17.md).
@@ -90,6 +91,14 @@ if (existsSync(sumsFile)) {
     process.exit(1);
   }
 }
+
+// The display tables: src/core/locales/<locale>.js (tools/i18n_build.mjs bundles them from locales/, which is never read at
+// run time and does not ship), read by the page and by this shell's own words (desktop/main.js imports app/src/core/i18n.js).
+// Copied with src/ above; a bundle older than its locales/ JSON stops the build.
+try { execFileSync(process.execPath, [join(game, 'tools/i18n_build.mjs'), '--check'], { stdio: 'pipe' }); }
+catch (e) { console.error(String(e.stderr || e.message).trim()); console.error('the display tables are stale: run node hd2d-mvp/tools/i18n_build.mjs'); process.exit(1); }
+for (const f of ['src/core/i18n.js', 'src/core/locales/zh-Hans.js', 'src/core/locales/en.js', 'src/core/locales/ja.js'])
+  if (!existsSync(join(out, f))) throw new Error(`${f} is not in the snapshot: update KEEP in build-app.mjs`);
 
 // BGM and the command / 计略 phrases (cue-*): per manifest slot, every remix and original candidate that exists locally, so the 曲目 switch finds
 // the same sets as in development; the manifest order (remix first) still decides the default. Both folders
@@ -142,6 +151,33 @@ for (const { dir, ref: [from, to], in: file } of WEBP) {
   writeFileSync(join(out, file), src.replaceAll(from, to));
 }
 
+// --mobile: the 旧版立绘 (0.4.4 and before, with the waist-up figures) ride in the APK under assets/ai/classic/, as the game shipped
+// them before 91ae9332 put the 铁线工笔 set in their place (the same pictures as tools/build_classic_art_pack.mjs's zip); the player
+// picks one on the first start (src/artset.js artUnchosen). Re-encoded below as the shipped set is. A clone without that history
+// (the open-source mirror) builds without them, and the game then offers only the 铁线工笔 set as before.
+const CLASSIC_REF = '91ae9332^', CLASSIC_DIRS = ['portraits', 'faces', 'halfbody'];
+if (MOBILE) {
+  let ref = null;
+  try { ref = execFileSync('git', ['rev-parse', '--verify', '-q', '--short', `${CLASSIC_REF}^{commit}`], { cwd: game, encoding: 'utf8' }).trim(); } catch {}
+  if (!ref) console.warn(`  --mobile: ${CLASSIC_REF} is not in this clone; the APK goes without the classic portraits`);
+  else {
+    const tmp = join(out, '..', `.classic-${process.pid}`);
+    rmSync(tmp, { recursive: true, force: true }); mkdirSync(tmp, { recursive: true });
+    try {
+      const tar = execFileSync('git', ['archive', '--format=tar', ref, '--', ...CLASSIC_DIRS.map((d) => `assets/ai/${d}`)], { cwd: game, maxBuffer: 1 << 30 });
+      execFileSync('tar', ['-x', '-C', tmp], { input: tar, maxBuffer: 1 << 30 });
+      for (const d of CLASSIC_DIRS) {
+        const src = join(tmp, 'assets/ai', d), dst = join(out, 'assets/ai/classic', d);
+        const list = JSON.parse(readFileSync(join(src, 'index.json'), 'utf8')).map(String).filter((k) => existsSync(join(src, `${k}.webp`)));
+        mkdirSync(dst, { recursive: true });
+        for (const k of list) { cpSync(join(src, `${k}.webp`), join(dst, `${k}.webp`)); files++; bytes += statSync(join(dst, `${k}.webp`)).size; }
+        writeFileSync(join(dst, 'index.json'), JSON.stringify(list));
+      }
+      writeFileSync(join(out, 'assets/ai/classic/pack.json'), `${JSON.stringify({ version: '0.4.4', from: ref })}\n`);
+    } finally { rmSync(tmp, { recursive: true, force: true }); }
+  }
+}
+
 // --mobile: re-encode in place under the same names (see the header). Each output is cached by its input and
 // settings; an encoding that comes out larger than its source keeps the source.
 const mobileCache = join(here, '.mobile-cache');
@@ -163,8 +199,10 @@ if (MOBILE) {
   const SETS = [
     { dir: 'assets/ai/portraits', args: ['-resize', '640', '0', '-q', '78'] },
     { dir: 'assets/ai/faces', args: ['-resize', '288', '0', '-q', '78'] },
-    { dir: 'assets/ai/halfbody', args: ['-q', '75'] },
     { dir: 'assets/ai/warground/maps', args: ['-q', '72'] },
+    { dir: 'assets/ai/classic/portraits', args: ['-resize', '640', '0', '-q', '78'] },
+    { dir: 'assets/ai/classic/faces', args: ['-resize', '288', '0', '-q', '78'] },
+    { dir: 'assets/ai/classic/halfbody', args: ['-q', '75'] },
   ];
   const rows = SETS.flatMap(({ dir, args }) => listIn(dir, /\.webp$/).map((file) => ({ file, label: dir, args: [...args, '-alpha_q', '100', '-sharp_yuv', '-metadata', 'none'] })));
   await recode(rows, '.webp', (src, dst, args) => run('cwebp', ['-quiet', ...args, src, '-o', dst]))

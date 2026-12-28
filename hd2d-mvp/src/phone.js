@@ -8,14 +8,22 @@ const mm = (s) => !!globalThis.matchMedia?.(s).matches;
 const touchOnly = mm('(pointer: coarse)') && !mm('(any-pointer: fine)');
 const mobile = globalThis.navigator?.userAgentData?.mobile === true || /\b(Android|iPhone|iPad|iPod)\b/i.test(globalThis.navigator?.userAgent ?? '');
 const mobileTouch = mobile && (mm('(pointer: coarse)') || mm('(any-pointer: coarse)'));
-const short = Math.min(globalThis.screen?.width ?? 9999, globalThis.screen?.height ?? 9999);
+const short = () => Math.min(globalThis.screen?.width ?? 9999, globalThis.screen?.height ?? 9999);
 // TOUCH: a finger drives the game, whatever the screen's size (a tablet too): the maps take two fingers for themselves, the page
 // never zooms or scrolls under them, and a long press brings no menu. PHONE adds the phone's own layout on a short screen. Before
 // 2026-11-20 the one flag did both, and an Android tablet (short side 800) lost the touch handling with the layout: Chrome took the
 // two fingers for its own gesture and cancelled our pointers mid-pinch (docs/dev/pitfalls/ui-input.md). ?touch / ?touch=0 for tests.
 const touchSeen = touchOnly || mobileTouch;
-export const PHONE = q.has('phone') ? q.get('phone') !== '0' : touchSeen && short < 600;
+const fits = () => (q.has('phone') ? q.get('phone') !== '0' : touchSeen && short() < 600);
+export const PHONE = fits();
+// Whether the screen has become one for the other layout since the page loaded: a foldable folded or opened. The layout cannot change
+// under a running game (PHONE is read all over), so app.js offers to load the page again (the bar .relayout).
+export const layoutStale = () => fits() !== PHONE;
 export const TOUCH = PHONE || (q.has('touch') ? q.get('touch') !== '0' : touchSeen);
+// The phone layout's two-tap steps (a gold cell first shows the route, a 计略 or 战术 first tells what it does) are for a finger,
+// which covers what it taps. A phone driven by its own pad (a handheld, the AYN Odin 2; src/pad.js) has a cursor or a focus that
+// already shows those, and A acts at once as on a desktop. Asked at the moment of the tap: the input may change at any time.
+export const phoneTouch = () => PHONE && globalThis.document?.body?.dataset.input !== 'pad';
 // The flat maps' canvas pixels per CSS px (src/warmap2d.js, src/strategyflat.js). 2 on a touch screen: a 3× phone at 3 cost frames
 // for nothing seen at arm's length. 3 on a desktop, where 系统 → 界面大小 zooms a 3840x2160 window to 2.5 (desktop/uiscale.js)
 // and 2 drew the maps soft.
@@ -55,21 +63,40 @@ if (TOUCH && globalThis.document) {
   document.addEventListener('contextmenu', (e) => { if (!e.target.closest?.('input, textarea')) e.preventDefault(); }); // no long-press menu
 }
 
+// The city panel's fold from the pad (app.js, a short Y on the 战略地图; a finger taps the header): from the tab to the numbers, from the
+// numbers to the details and back; 'close' puts the details away. Gives 'open', 'folded' or 'mini'. Set below, on a phone only.
+export let cityFold = () => null;
+
 if (PHONE && globalThis.document) {
-  document.body.classList.add('phone');
+  document.body.classList.add('phone'); document.documentElement.classList.add('phone'); // html.phone: phone.css's page-level rules
   // The phone's stylesheet is fetched here, on a phone only. A desktop window never loads it: its rules would match nothing there,
-  // but its :has() selectors still cost the browser a little on every redraw of the HUD (a frame late in tests/strategyflat's
-  // title-to-record ease, 2026-11-14).
-  document.head.append(Object.assign(document.createElement('link'), { rel: 'stylesheet', href: new URL('./phone.css?v=8', import.meta.url).href }));
+  // but they still cost the browser a little on every redraw of the HUD (its :has() selectors, before src/hasstate.js took their
+  // place, made tests/strategyflat's title-to-record ease a frame late, 2026-11-14).
+  document.head.append(Object.assign(document.createElement('link'), { rel: 'stylesheet', href: new URL('./phone.css?v=18', import.meta.url).href }));
   applyMargins();
   for (const t of ['resize', 'orientationchange']) addEventListener(t, () => { applyMargins(); setTimeout(applyMargins, 300); });
   // (Double-tap zoom is turned off in src/phone.css with touch-action, which leaves a quick second tap its click.)
   // A tap on the city panel's header or on a general's card (not on a button in it) folds it open and shut; the state
   // is on <body> so it outlives the HUD's redraws.
+  // The city panel has three states (bili_20035525053@bilibili, 2026-11-28: the folded numbers still stood over the map):
+  // ◂ in its header tucks it away to a tab with the city's name on the left edge (body.city-mini, kept for the next game
+  // and the next launch); a tap on the tab brings back the numbers, and a tap on the header then opens the details, as before.
+  const body = document.body, mini = (on) => {
+    body.classList.toggle('city-mini', on); if (on) body.classList.remove('city-open');
+    try { localStorage.setItem('hd2d-city-mini', on ? '1' : '0'); } catch {}
+  };
+  try { body.classList.toggle('city-mini', localStorage.getItem('hd2d-city-mini') === '1'); } catch {}
+  cityFold = (want) => {
+    if (want === 'close') body.classList.remove('city-open');
+    else if (body.classList.contains('city-mini')) mini(false);
+    else body.classList.toggle('city-open');
+    return body.classList.contains('city-mini') ? 'mini' : body.classList.contains('city-open') ? 'open' : 'folded';
+  };
   document.addEventListener('click', (e) => {
     if (e.target.closest?.('.dock .tabs')) return void document.body.classList.remove('city-open'); // the command list takes the open panel's place
+    if (e.target.closest?.('.citypanel .citymin')) return void mini(true);
     if (e.target.closest?.('button, a, input, summary, .acts')) return;
-    if (e.target.closest?.('.citypanel header')) document.body.classList.toggle('city-open');
+    if (e.target.closest?.('.citypanel header')) { if (body.classList.contains('city-mini')) mini(false); else body.classList.toggle('city-open'); }
     else if (e.target.closest?.('.unitpanel:not(.compare)')) document.body.classList.toggle('card-open');
     else if (!e.target.closest?.('.citypanel')) document.body.classList.remove('city-open');
   });

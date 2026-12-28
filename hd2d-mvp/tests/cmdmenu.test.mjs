@@ -34,22 +34,96 @@ test('a city opens with the list closed; a group opens, swaps and closes it', as
   await tabBtn('军').click(); assert.equal(await shown(), false, 'the same group again closes it');
 });
 
-test('each row says what it does, or why it cannot be done', async () => {
+// What each row says when it can be done (界面说明文字整改清单_2026-11-30, 命令栏逐项验收): a price, a threshold or the
+// cities it reaches, else the name alone; a reason it cannot be done always takes that place.
+const NOTES = { 出阵: '相邻敌城／空城', 调遣: '相邻己城／空城', 征兵: '每100兵20金，进预备兵', 侦察: '1 张命令书，可连续查城',
+  运输: '相邻己城 · 金／米／宝', 赏赐: '忠诚低于 90', 卖宝: '每件 100 金', 医馆: '治伤 50 金', 书馆: '智力低于 80', 同盟: '可废除已有同盟' };
+test('each row says what the player needs before choosing it, or why it cannot be done', async () => {
   await openCmds(page, '町');
   assert.deepEqual((await rows()).map((r) => [r.name, r.note, r.off]), [
-    ['买米', '在市集用金买米', false], ['卖米', '在市集卖米换金', false], ['卖宝', '没有宝物', true],
-    ['医馆', '没有负伤的武将', true], ['书馆', '此城没有书馆', true], ['铁铺', '为武将购买武器与防具', false]]);
+    ['买米', '', false], ['卖米', '', false], ['卖宝', '没有宝物', true],
+    ['医馆', '没有负伤的武将', true], ['书馆', '此城没有书馆', true], ['铁铺', '', false]]);
+  for (const t of ['城', '军', '仓', '町', '谋']) {
+    await openCmds(page, t);
+    for (const r of await rows()) assert.equal(r.note, r.off ? r.note || 'a reason' : NOTES[r.name] ?? '', `${t} ${r.name}`);
+  }
   await openCmds(page, '军');
   assert.deepEqual((await rows()).filter((r) => r.free).map((r) => r.name), ['分兵', '任命']);
+  assert.deepEqual(await page.evaluate(() => [...document.querySelectorAll('.dock .acts .cmd em.free')].map((e) => e.textContent)), ['免令', '免令'], 'a mark that reads in full');
+  for (const a of ['分兵', '任命']) assert.ok(await page.getByRole('menuitem', { name: new RegExp(`^${a}.*不消耗命令书`) }).isVisible(), `${a} is named as spending no 命令书`);
+  assert.equal(await page.getByRole('menuitem', { name: /^出阵.*不消耗命令书/ }).count(), 0);
   await tabBtn('军').click();
 });
 
-test('no row\'s note is cut short, in any group', async () => {
-  for (const t of ['城', '军', '仓', '町']) {
+test('compact groups keep notes and free marks in full, and centre a names-only list', async () => {
+  const list = page.locator('.dock .acts');
+  const clips = () => list.evaluate((a) => [...a.querySelectorAll('.cmd > *')].filter((s) => s.scrollWidth > s.clientWidth).map((s) => s.textContent));
+  for (const [t, width] of Object.entries({ 城: 144, 军: 264, 仓: 240, 町: 232, 谋: 208 })) {
     await openCmds(page, t);
-    assert.deepEqual(await page.evaluate(() => [...document.querySelectorAll('.dock .acts .cmd small')].filter((s) => s.scrollWidth > s.clientWidth).map((s) => s.textContent)), [], t);
+    assert.equal((await list.boundingBox()).width, width, t);
+    assert.deepEqual(await clips(), [], t);
+    if (t === '城') assert.ok(await list.evaluate((a) => [...a.querySelectorAll('b')].every((b) => getComputedStyle(b).textAlign === 'center')));
   }
-  await tabBtn('町').click();
+  await tabBtn('谋').click();
+});
+
+test('城 makes room for the disabled reason and 免令 together, then shrinks on redraw', async () => {
+  const saved = await page.evaluate(() => { const { g } = window.__game; return { books: g.books, freeSave: g.freeSave }; });
+  const set = (state) => page.evaluate((s) => { Object.assign(window.__game.g, s); window.__game.debug.hud(); }, state);
+  try {
+    await set({ books: 0, freeSave: true });
+    await openCmds(page, '城');
+    const row = page.locator('.dock .cmd[data-act=save]');
+    assert.equal(await row.locator('em').textContent(), '免令');
+    assert.equal(await row.locator('small').textContent(), '命令书已用完');
+    assert.ok(await row.evaluate((b) => [...b.children].every((s) => s.clientWidth > 0 && s.scrollWidth <= s.clientWidth)));
+    assert.ok((await page.locator('.dock .acts').boundingBox()).width >= 200);
+    await set(saved);
+    assert.equal((await page.locator('.dock .acts').boundingBox()).width, 144);
+  } finally { await set(saved); if (await shown()) await tabBtn('城').click(); }
+});
+
+// 含辛@devblog #1095: what is at its cap shows so before it is chosen.
+test('at the cap: the number is green, its field and its command are greyed with the reason', async () => {
+  const KEYS = ['land', 'industry', 'pop', 'disaster', 'gov'];
+  const saved = await page.evaluate((ks) => { const { g } = window.__game, c = g.cities[g.factions[g.player].city]; return Object.fromEntries(ks.map((k) => [k, c[k]])); }, KEYS);
+  const set = (state) => page.evaluate((s) => { const { g } = window.__game; Object.assign(g.cities[g.factions[g.player].city], s); window.__game.debug.hud(); }, state);
+  const full = () => page.evaluate(() => [...document.querySelectorAll('.citypanel .stats .full')].map((d) => d.dataset.k));
+  const row = async (name) => { const r = (await rows()).find((x) => x.name === name); return [r.note, r.off]; };
+  await pick(names[0]);
+  try {
+    // One short of each cap: nothing is marked.
+    await set({ land: 998, industry: 998, pop: 9998, disaster: 98, gov: 99 });
+    await openCmds(page, '城');
+    assert.deepEqual(await full(), []);
+    assert.deepEqual([await row('开发'), await row('防灾')], [['', false], ['', false]]);
+
+    // 土地 above the cap (the 秘技 city's 9999) is full as well; 开发 stays open for the other two.
+    await set({ land: 9999 });
+    assert.deepEqual(await full(), ['land']);
+    const [green, plain] = await page.evaluate(() => ['land', 'industry'].map((k) => getComputedStyle(document.querySelector(`.citypanel .stats [data-k="${k}"] b`)).color));
+    assert.notEqual(green, plain);
+    assert.deepEqual(await row('开发'), ['', false]);
+    await page.locator('.dock .cmd[data-act=develop]').click();
+    assert.deepEqual(await page.evaluate(() => [...document.querySelectorAll('.modal [data-k]')].map((b) => [b.dataset.k, b.disabled, b.title])),
+      [['land', true, '已经达到上限'], ['industry', false, ''], ['pop', false, '']]);
+    // 产业 becomes the field of last time; once it is full the keys start on the first field that is not.
+    await page.locator('.modal [data-k=industry]').click();
+    await page.locator('.modal tr[data-id]').first().waitFor();
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(() => !document.querySelector('.shade'));
+    await set({ industry: 999 });
+    await openCmds(page, '城');
+    await page.locator('.dock .cmd[data-act=develop]').click();
+    assert.equal(await page.evaluate(() => document.activeElement.dataset.k), 'pop');
+    await page.keyboard.press('Escape');
+
+    await set({ pop: 9999, disaster: 99, gov: 100 });
+    assert.deepEqual((await full()).sort(), [...KEYS].sort());
+    assert.deepEqual([await row('开发'), await row('防灾')], [['已经达到上限', true], ['防灾已满', true]]);
+    await openCmds(page, '仓');
+    assert.deepEqual(await row('赈济'), [await page.evaluate(async () => (await import('./src/core/game.js')).charity(window.__game.g, window.__game.g.factions[window.__game.g.player].city, 10, 0).msg), true]);
+  } finally { await set(saved); if (await shown()) await page.locator('.dock .tabs .btn.on').click(); }
 });
 
 // The menu as 阿拉神丁@qq laid it out (2026-11-18): one character for a group, two for a command; since 2026-11-20 the five
@@ -85,6 +159,9 @@ test('征兵 tells the shortfall and starts the slider on it', async () => {
   const hint = await page.locator('.modal p.hint').first().textContent();
   assert.match(hint, new RegExp(`城中${want.n}将可带兵 ${want.n * 1000}，现有 ${want.n * 1000 - want.need}（含预备兵 300），还需征兵 ${want.need}`), hint);
   assert.equal(await page.locator('.modal input[type=range]').first().inputValue(), String(Math.ceil(want.need / 100)));
+  // the price and where the men go beside the amount; the cap on 最多 itself
+  assert.equal(await page.locator('.modal .row small.unit').textContent(), '每百人 20 金 · 进预备兵');
+  assert.equal(await page.locator('.modal .row .btn.mini', { hasText: '最多' }).textContent(), `最多 ${await page.locator('.modal input[type=range]').first().getAttribute('max')}`);
   await page.keyboard.press('Escape'); await page.waitForFunction(() => !document.querySelector('.modal'));
   await page.keyboard.press('Escape');
 });

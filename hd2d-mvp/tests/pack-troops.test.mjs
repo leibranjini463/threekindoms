@@ -3,8 +3,7 @@
 // with the open-source repository only: in a release package (no troops/looks.json) the squads wear the original kinds, quietly.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import { startGame, newCampaign } from './game.mjs';
+import { startGame, newCampaign, fixturePack } from './game.mjs';
 
 const drawn = (page) => page.evaluate(() => {
   const seen = new Set();
@@ -17,13 +16,7 @@ const pickFormation = async (page) => {
   await page.waitForSelector('.tq-start button', { timeout: 30000 });
 };
 
-const dir = new URL('../tools/fixtures/packs/test-troops/', import.meta.url);
-const servePack = async (ctx) => {
-  await ctx.route(/\/mods\/test-troops\/[a-z]+\.json$/, (r) => {
-    const f = new URL(r.request().url().split('/').pop(), dir);
-    return fs.existsSync(f) ? r.fulfill({ path: f.pathname, contentType: 'application/json' }) : r.fulfill({ status: 404 });
-  });
-};
+const servePack = (ctx) => fixturePack(ctx, 'test-troops');
 // As a release package: the list of looks is not there.
 const released = async (ctx) => { await servePack(ctx); await ctx.route(/\/sprites\/troops\/looks\.json$/, (r) => r.fulfill({ status: 404 })); };
 

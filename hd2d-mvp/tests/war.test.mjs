@@ -494,7 +494,7 @@ for (const q of ['', '&flat']) test(`every cell names its ground in the tip and 
     const off = await state(); assert.equal(off.gtags.length, 0, 'no plaques while it is off'); assert.ok(off.tags.length && off.tags.every((d) => d !== 'none'), 'the tags show'); assert.ok(off.a.every((a) => a === 1));
     await page.keyboard.down('t'); const on = await state(); await page.keyboard.up('t');
     assert.ok(on.gtags.length >= on.units, `a plaque for each general's cell and those behind: ${on.gtags.length} for ${on.units}`);
-    for (const [t, d] of on.gtags) assert.equal(t, d, 'the plaque names the ground');
+    for (const [t, d] of on.gtags) assert.ok(t && ['forest', 'sand_ground', 'plain_ground', 'river', 'mountain', 'castle', 'village'].includes(d), `the plaque names the ground and carries its kind: ${t} ${d}`);
     assert.ok(on.tags.every((d) => d === 'none'), 'every name tag is away'); assert.ok(on.a.every((a) => Math.abs(a - 0.18) < 0.02), `figures at 0.18: ${on.a}`);
     const gone = await state(); assert.equal(gone.gtags.length, 0, 'the plaques go on release'); assert.ok(gone.tags.every((d) => d !== 'none') && gone.a.every((a) => a === 1), 'tags and figures come back');
     // ... and every cell they name really is that ground
@@ -520,7 +520,7 @@ for (const v of VIEWS) test(`the unit card lists every field, the equipment with
     w.cancel(); w.cancel(); w.hoverCell(null);
     const u = f.side(f.human)[0], o = g.officers[u.id], wp = D.equipment[o.weapon], ar = D.equipment[24 + o.armor];
     u.qimen = 3; w.clickCell(u.x, u.y);
-    return { gear: [wp ? `武器 ${wp.name} 攻+${wp.atk}` : '武器 —', ar ? `防具 ${ar.name} 防+${ar.dfn}` : '防具 —'], name: G.name(u.id), id: u.id };
+    return { gear: [wp ? `武器 ${G.equipName(o.weapon)} 攻+${wp.atk}` : '武器 —', ar ? `防具 ${G.equipName(24 + o.armor)} 防+${ar.dfn}` : '防具 —'], name: G.name(u.id), id: u.id };
   });
   const c = await card(page);
   try {
@@ -852,14 +852,14 @@ test('each field shop kind builds its own building', async () => {
     await p.waitForFunction(() => document.body.dataset.screen === 'war' && window.__game.war, null, { timeout: 30000 });
     const r = await p.evaluate(() => { const w = window.__game.war; return { flat: !!w.flat, kinds: w.field.villages.map((v) => v.kind).sort(), lm: w.probe().landmarks.filter((x) => x.kind === 'village') }; });
     assert.ok(!r.flat, '3D');
-    assert.deepEqual(r.kinds, ['病院', '武器店', '米店'].sort(), 'this city has all three shops');
-    assert.deepEqual(r.lm.map((x) => x.shop).sort(), ['病院', '武器店', '米店'].sort(), 'each village group knows its shop');
-    const own = { 武器店: 'chimney', 米店: 'granary', 病院: 'herbRack' };
+    assert.deepEqual(r.kinds, ['hospital', 'rice_shop', 'weapon_shop'], 'this city has all three shops');
+    assert.deepEqual(r.lm.map((x) => x.shop).sort(), ['hospital', 'rice_shop', 'weapon_shop'], 'each village group knows its shop');
+    const own = { weapon_shop: 'chimney', rice_shop: 'granary', hospital: 'herbRack' };
     for (const x of r.lm) {
       assert.ok(x.parts.includes(own[x.shop]), `${x.shop} has its signature piece ${own[x.shop]}: ${x.parts}`);
       for (const [k, v] of Object.entries(own)) if (k !== x.shop) assert.ok(!x.parts.includes(v), `${x.shop} has no ${v}`);
     }
-    assert.ok(r.lm.find((x) => x.shop === '武器店').parts.includes('smoke'), 'the smithy smokes');
+    assert.ok(r.lm.find((x) => x.shop === 'weapon_shop').parts.includes('smoke'), 'the smithy smokes');
     // The smoke moves with the frame update, and a village with no kind is still the farmhouse pair.
     const sm = async () => p.evaluate(() => { const o = []; window.__game.war.scene.traverse((n) => n.name === 'smoke' && o.push([n.position.y, n.material.opacity, n.scale.x])); return o; });
     const s1 = await sm(); await p.waitForTimeout(700); const s2 = await sm();
@@ -873,7 +873,7 @@ test('each field shop kind builds its own building', async () => {
     // every building keeps its eaves inside its cell, on either side of the courtyard wall
     const fit = await p.evaluate(async () => {
       const S = await import('./src/structures.js'), T = window.__game.war.scene.constructor, out = [];
-      for (const kind of ['武器店', '米店', '病院']) for (const side of [-1, 1]) for (let seed = 1; seed < 6; seed++) {
+      for (const kind of ['weapon_shop', 'rice_shop', 'hospital']) for (const side of [-1, 1]) for (let seed = 1; seed < 6; seed++) {
         const sc = new T(); S.buildVillage(sc, { x: 0, z: 0, h: 0 }, seed, kind); const g = sc.children[0]; g.rotation.y = 0; g.updateMatrixWorld(true);
         const w = g.getObjectByName('courtyardWall'); w.scale.x = side; g.updateMatrixWorld(true);
         const box = { min: [9, 9], max: [-9, -9] };
@@ -1458,7 +1458,7 @@ test('a tag that was bumped aside or up goes back to its own place over the head
   const shape = () => p.evaluate(() => {
     const on = (e) => { const b = e.getBoundingClientRect(); return b.right > 0 && b.left < innerWidth && b.bottom > 0 && b.top < innerHeight; };
     const signs = [...document.querySelectorAll('.vtag')].map((e) => e.getBoundingClientRect());
-    return [...document.querySelectorAll('.tag')].filter((e) => getComputedStyle(e).display !== 'none' && on(e)).map((e) => ({ held: (() => { const b = e.getBoundingClientRect(), x = b.left - parseInt(e.style.marginLeft || '0'), y = b.top - parseInt(e.style.marginTop || '0'); return signs.some((s) => x < s.right + 2 && x + b.width > s.left - 2 && y < s.bottom + 1 && y + b.height > s.top - 1); })(), name: e.querySelector('b').textContent, dot: e.classList.contains('dot'), ml: parseInt(e.style.marginLeft || '0'), mt: parseInt(e.style.marginTop || '0'), leader: getComputedStyle(e.querySelector('s')).display !== 'none' }));
+    return [...document.querySelectorAll('.tag')].filter((e) => getComputedStyle(e).display !== 'none' && on(e)).map((e) => ({ held: (() => { const b = e.getBoundingClientRect(), x = b.left - parseInt(e.style.marginLeft || '0'), y = b.top - parseInt(e.style.marginTop || '0'); return x < 2 || x + b.width > innerWidth - 2 || signs.some((s) => x < s.right + 2 && x + b.width > s.left - 2 && y < s.bottom + 1 && y + b.height > s.top - 1); })(), name: e.querySelector('b').textContent, dot: e.classList.contains('dot'), ml: parseInt(e.style.marginLeft || '0'), mt: parseInt(e.style.marginTop || '0'), leader: getComputedStyle(e.querySelector('s')).display !== 'none' }));
   });
   try {
     await p.evaluate(() => { const w = window.__game.war, f = w.field; w.cancel(); w.cancel(); f.alive.slice(0, 6).forEach((u, i) => window.__put(u, 14 + (i % 3), 8 + ((i / 3) | 0))); w.frame(15, 8, 32); });
@@ -1570,10 +1570,10 @@ test('the lens: PROFILES.war and one tilt-shift per zoom step, none looking stra
     for (let i = 0; i < 3; i++) { w.zoom(-150); await new Promise((r) => setTimeout(r, 1300)); out.steps[w.viewState().zoom] = w.dof(); }
     return out;
   });
-  assert.deepEqual(r.war.bloom, [0.32, 0.5, 0.86]); assert.equal(r.war.warmth, 0.03); assert.equal(r.war.vignette, 0.8); assert.equal(r.war.grain, 0.004);
+  assert.deepEqual(r.war.bloom, [0.3, 0.48, 0.88]); assert.equal(r.war.warmth, 0.025); assert.equal(r.war.vignette, 0.74); assert.equal(r.war.grain, 0.004);
   const L = (k, keys) => keys.map((n) => r.steps[k]?.[n]);
-  assert.deepEqual(L('whole', ['dof', 'band', 'far', 'near']), [1.0, 0.12, 1.2, 1], '全景 the softest');
-  assert.deepEqual(L('far', ['dof', 'band', 'far', 'near']), [1.2, 0.09, 1.3, 1]);
+  assert.deepEqual(L('whole', ['dof', 'band', 'far', 'near']), [1.0, 0.12, 1.15, 0.9], '全景 the softest');
+  assert.deepEqual(L('far', ['dof', 'band', 'far', 'near']), [1.15, 0.1, 1.2, 0.9]);
   // mid and near: ~2 cells of depth sharp either side of the focus in world units, near-side weight at most 0.8, max blur about HEAD's (~5 px)
   assert.deepEqual(L('mid', ['dof', 'bandWorld', 'far', 'near']), [1.4, 2.2, 1.4, 0.8]); assert.deepEqual(L('near', ['dof', 'bandWorld', 'far', 'near']), [1.4, 2.2, 1.5, 0.8]);
   for (const k of ['whole', 'far', 'mid', 'near']) assert.equal(r.steps[k].strength, r.steps[k].dof, 'the post pass reads strength');

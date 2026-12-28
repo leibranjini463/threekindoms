@@ -4,6 +4,7 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { canvasTex, rng } from './pixel.js';
+import { t } from './core/i18n.js';
 
 // ---------- Textures ----------
 const px = (w, h, draw) => canvasTex(w, h, draw, { repeat: true });
@@ -88,7 +89,7 @@ export const MAT = {
   ridge: new THREE.MeshStandardMaterial({ color: '#23272e', roughness: 0.9 }),
   red: new THREE.MeshStandardMaterial({ color: '#8a2a1e', roughness: 0.9 }),
   gate: new THREE.MeshStandardMaterial({ color: '#2a1a12', roughness: 1 }),
-  lantern: new THREE.MeshStandardMaterial({ color: '#c0402a', emissive: '#ff6a30', emissiveIntensity: 1.6 }),
+  lantern: new THREE.MeshStandardMaterial({ color: '#c0402a', emissive: '#ff6a30', emissiveIntensity: 0.95 }),
   wood: new THREE.MeshStandardMaterial({ color: '#4a3424', roughness: 1 }),
   hay: new THREE.MeshStandardMaterial({ color: '#a8843f', roughness: 1, flatShading: true }),
   crate: new THREE.MeshStandardMaterial({ color: '#6e5032', roughness: 1 }),
@@ -170,12 +171,12 @@ export function buildFortress(scene, c, color = '#5a5a66', { roofMat = null, lig
   piece(gt, new THREE.BoxGeometry(0.2, 0.1, 0.09), MAT.hall, 0, WH + 0.09, 0);
   roof(gt, 0.17, 0.1, 0.08, WH + 0.14, roofM, { ridgeMat: gold });
   for (const sx of [-1, 1]) { const l = piece(gt, new THREE.BoxGeometry(0.025, 0.035, 0.025), MAT.lantern, sx * 0.07, WH + 0.13, 0.075); l.castShadow = false; }
-  // Keep: a tall stone podium, then three red-columned storeys stepping in, each under its own curved roof,
-  // with lanterns hung at the eave corners of the lower two.
-  const hall = new THREE.Group(); hall.position.set(0, 0, -0.22); g.add(hall);
-  piece(hall, new THREE.BoxGeometry(0.52, 0.14, 0.27), MAT.stone, 0, 0.07, 0);
-  const storeys = [[0.42, 0.17, 0.19, 0.3, 0.17, 0.09], [0.32, 0.14, 0.15, 0.24, 0.13, 0.09], [0.22, 0.12, 0.11, 0.17, 0.1, 0.11]];
-  let y = 0.14;
+  // Keep: flush against the north rampart with slim Z-depth so the centered mounted defender stands in an open
+  // stone courtyard rather than clipping through the three-storey eaves (V-06).
+  const hall = new THREE.Group(); hall.position.set(0, 0, -0.35); g.add(hall);
+  piece(hall, new THREE.BoxGeometry(0.56, 0.13, 0.18), MAT.stone, 0, 0.065, 0);
+  const storeys = [[0.46, 0.15, 0.14, 0.30, 0.12, 0.08], [0.35, 0.13, 0.11, 0.24, 0.095, 0.08], [0.24, 0.11, 0.085, 0.17, 0.075, 0.09]];
+  let y = 0.13;
   storeys.forEach(([w, h, d, ax, az, rh], k) => {
     piece(hall, new THREE.BoxGeometry(w, h, d), MAT.hall, 0, y + h / 2, 0);
     roof(hall, ax, az, rh, y + h, roofM, { ridgeMat: k === 2 ? gold : MAT.ridge, lift: 0.3 });
@@ -200,7 +201,7 @@ export function buildFortress(scene, c, color = '#5a5a66', { roofMat = null, lig
   const lights = [];
   if (!withLights) return { lights, flags, group: g };
   // Kept low and in front of the buildings, so they light walls and ground rather than flare on the roofs.
-  for (const [x, y, z] of [[0, 0.2, E + 0.3], [0, 0.12, 0.08]]) { const l = new THREE.PointLight('#ff9a48', 1.1, 1.8, 1.8); l.position.set(c.x + x * Math.cos(facing) + z * Math.sin(facing), c.h + y, c.z - x * Math.sin(facing) + z * Math.cos(facing)); scene.add(l); lights.push(l); }
+  for (const [x, y, z] of [[0, 0.2, E + 0.3], [0, 0.12, 0.08]]) { const l = new THREE.PointLight('#ff9a48', 0.42, 1.3, 2.2); l.position.set(c.x + x * Math.cos(facing) + z * Math.sin(facing), c.h + y, c.z - x * Math.sin(facing) + z * Math.cos(facing)); scene.add(l); lights.push(l); }
   return { lights, flags, group: g };
 }
 
@@ -273,7 +274,8 @@ const SHOP = {
   smoke: new THREE.SpriteMaterial({ map: smokeTex, transparent: true, depthWrite: false, opacity: 0.55 }),
 };
 const banners = {};
-const bannerMat = (ch, bg, fg) => (banners[ch] ||= new THREE.MeshStandardMaterial({ map: bannerTex(ch, bg, fg), side: THREE.DoubleSide, roughness: 1 }));
+// Keyed by the colours too: a sign with no character (English, map.banner_*) is told apart by its dye alone.
+const bannerMat = (ch, bg, fg) => (banners[`${ch}|${bg}|${fg}`] ||= new THREE.MeshStandardMaterial({ map: bannerTex(ch, bg, fg), side: THREE.DoubleSide, roughness: 1 }));
 // A box whose texture keeps its scale: every face's UV spans its real size over `tile` world units.
 function sbox(w, h, d, tile = 0.11) {
   const gg = new THREE.BoxGeometry(w, h, d), uv = gg.attributes.uv, dims = [[d, h], [d, h], [w, d], [w, d], [w, h], [w, h]];
@@ -334,7 +336,7 @@ function smithy(g) {
     const sh = piece(rack, cyl(0.055, 0.055, 0.014, 12), SHOP.shield, x, 0.058, z); sh.rotation.set(Math.PI / 2 - 0.35, ry, 0, 'YXZ');
     piece(rack, cyl(0.014, 0.014, 0.018, 8), SHOP.steel, x, 0.058, z + 0.012).rotation.set(Math.PI / 2 - 0.35, ry, 0, 'YXZ');
   }
-  banner(g, 0.36, 0.36, '武', '#8a2a1e', '#f0e2b8', 0);
+  banner(g, 0.36, 0.36, t('map.banner_weapon_shop'), '#8a2a1e', '#f0e2b8', 0);
   // Smoke: soft puffs that rise from the chimney top, grow and fade.
   const puffs = []; for (let i = 0; i < 4; i++) { const s = new THREE.Sprite(SHOP.smoke.clone()); s.name = 'smoke'; g.add(s); puffs.push(s); }
   const cx = forge.position.x + 0.02, cz = forge.position.z - 0.02;
@@ -367,7 +369,7 @@ function riceStore(g) {
   }
   piece(g, new THREE.BoxGeometry(0.05, 0.05, 0.05), MAT.wood, 0.32, 0.025, 0.36, 0.3);
   piece(g, new THREE.BoxGeometry(0.036, 0.003, 0.036), SHOP.grain, 0.32, 0.051, 0.36, 0.3);
-  banner(g, -0.08, 0.42, '米', '#c89a2e', '#5a3a14', 0, 0.48);
+  banner(g, -0.08, 0.42, t('map.banner_rice_shop'), '#c89a2e', '#5a3a14', 0, 0.48);
   return null;
 }
 
@@ -401,14 +403,14 @@ function clinic(g) {
     return rk;
   };
   rackAt(0.34, 0.1, 0.1, 'herbRack'); rackAt(0.34, 0.34, -0.15, 'herbRack'); rackAt(-0.35, 0.36, 0.05, 'herbRack');
-  banner(g, 0.12, 0.42, '医', '#e8e0c8', '#2e6a4a', 0, 0.46);
+  banner(g, 0.12, 0.42, t('map.banner_hospital'), '#e8e0c8', '#2e6a4a', 0, 0.46);
   return null;
 }
 
 
-const SHOPS = { 武器店: smithy, 米店: riceStore, 病院: clinic };
+const SHOPS = { weapon_shop: smithy, rice_shop: riceStore, hospital: clinic };
 // Where each building's own ridge centre lies in the cell (the plaque hangs over it), in the group's frame.
-const RIDGE = { 武器店: [0.04, -0.2], 米店: [-0.15, -0.28], 病院: [-0.05, -0.28] };
+const RIDGE = { weapon_shop: [0.04, -0.2], rice_shop: [-0.15, -0.28], hospital: [-0.05, -0.28] };
 // One village cell: the building of its kind (a plain village keeps the farmhouse pair). Returns the label anchor
 // (over the building's ridge, 0.3 above it at 0.45); `.tick(t)` animates the smoke when the building has any.
 export function buildVillage(scene, c, seed, kind) {
@@ -420,9 +422,10 @@ export function buildVillage(scene, c, seed, kind) {
 }
 // A lone farmhouse on the castle's outskirts.
 export function buildCottage(scene, c, seed) {
-  const r = rng(seed), g = new THREE.Group(); g.position.set(c.x, c.h, c.z); g.rotation.y = r() * Math.PI * 2; scene.add(g);
+  const r = rng(seed), g = new THREE.Group(); g.position.set(c.x, c.h, c.z); g.rotation.y = r() * Math.PI * 2;
+  const sc = 0.88 + r() * 0.2; g.scale.set(sc, 0.92 + r() * 0.16, sc); scene.add(g);
   piece(g, new THREE.BoxGeometry(0.34, 0.17, 0.2), MAT.house, 0, 0.085, 0);
-  roof(g, 0.22, 0.14, 0.12, 0.17, r() < 0.6 ? MAT.thatch : MAT.roofGrey, { ridge: 0.5, lift: 0.1 });
+  roof(g, 0.22, 0.14, 0.12, 0.17, r() < 0.55 ? MAT.thatch : MAT.roofGrey, { ridge: 0.5, lift: 0.1 });
 }
 
 // ---------- Strategy-map towns ----------

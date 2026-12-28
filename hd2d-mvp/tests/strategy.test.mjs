@@ -195,7 +195,7 @@ test('the 铁铺 list shows each officer\'s weapon and armour', async () => {
     const { g, G } = window.__game, home = g.factions[g.player].city;
     G.data().cities[home].facilities.weapons = true; window.__game.strategy.refresh(g);
     const id = g.cities[home].officers[0], o = g.officers[id], eq = G.data().equipment;
-    return { city: G.cityName(home), name: G.name(id), weapon: eq[o.weapon]?.name ?? '—', armor: eq[24 + o.armor]?.name ?? '—' };
+    return { city: G.cityName(home), name: G.name(id), weapon: (eq[o.weapon] && G.equipName(o.weapon)) || '—', armor: (eq[24 + o.armor] && G.equipName(24 + o.armor)) || '—' };
   });
   await page.evaluate((n) => [...document.querySelectorAll('.ctag')].find((e) => e.textContent.includes(n)).click(), want.city);
   await cmd(page, '町', '铁铺');
@@ -210,6 +210,28 @@ test('the 铁铺 list shows each officer\'s weapon and armour', async () => {
   assert.ok(t.cells.some((c) => c.startsWith(want.armor)), `${want.name}'s ${want.armor} in his row ${t.cells}`);
   await page.keyboard.press('Escape');
   await page.waitForSelector('.shade', { state: 'detached' });
+});
+
+// The 人物志 lists 体 (the 体力上限) beside 武、智、德 (真真@devblog, 2026-11-25): the record's own cap when the editor set one,
+// else the template's, and not the 体力 left this month.
+test('the 人物志 lists each officer\'s 体力上限 as 体', async () => {
+  const want = await page.evaluate(() => {
+    const { g, G } = window.__game, home = g.factions[g.player].city, [a, b] = g.cities[home].officers;
+    const hp = g.officers[a].hp; g.officers[a].hp = 1; g.officers[b].maxHp = 77;
+    return { hp, a: { name: G.name(a), cap: String(G.data().officers[a].hp) }, b: { name: G.name(b), cap: '77' } };
+  });
+  await page.click('.wikibtn');
+  await page.waitForSelector('.modal .wikitable');
+  const t = await page.evaluate((names) => {
+    const heads = [...document.querySelectorAll('.modal .wikitable thead th')].map((e) => e.textContent);
+    const at = heads.indexOf('体'), rows = [...document.querySelectorAll('.modal .wikitable tbody tr')];
+    return { heads, cells: names.map((n) => rows.find((r) => r.querySelector('td.nm').textContent.includes(n)).querySelectorAll('td')[at]?.textContent) };
+  }, [want.a.name, want.b.name]);
+  assert.deepEqual(t.heads.slice(1, 5), ['武', '智', '德', '体'], `columns ${t.heads}`);
+  assert.deepEqual(t.cells, [want.a.cap, want.b.cap]);
+  await page.keyboard.press('Escape');
+  await page.waitForSelector('.shade', { state: 'detached' });
+  await page.evaluate((hp) => { const { g } = window.__game, [a, b] = g.cities[g.factions[g.player].city].officers; g.officers[a].hp = hp; delete g.officers[b].maxHp; }, want.hp);
 });
 
 // The help tells the keys it used to leave out (feedback R11, 2026-11-02): on its 操作 page (src/controls.js), 键鼠, across
@@ -345,88 +367,50 @@ test('读取记录 from the system menu opens a record mid-campaign', async () =
   try { await page.waitForFunction(() => { const g = window.__game.g; return g.current === g.player && !document.querySelector('.aiturn, .panel.msg'); }, null, { timeout: 90000 }); } finally { stop(); }
 });
 
-// The bug from the 2026-10-29 playtest: one faction's plaque was still fading out (200 ms) when the next one
-// attacked the player at once, and the war screen took away the fading plaque instead of the attacker's, which
-// then stayed over the 白兵 orders. Run last: it leaves the page on the war screen.
-test('when an AI faction attacks the player right after another\'s turn, no 战略中 stays over the war', async () => {
-  const stop = closeMessages(page);
-  let left;
-  try {
-    left = await page.evaluate(async () => {
-      const { g, G, io, debug } = window.__game, P = g.player, home = g.factions[P].city;
-      const ais = g.factions.map((x, i) => i).filter((i) => i !== P && g.factions[i] && !g.factions[i].dead && g.cities.some((c) => c.faction === i));
-      const by = G.roads(home).map((c) => g.cities[c]).find((c) => ais.includes(c.faction) && c.officers.length);
-      const fB = by ? by.faction : ais[0], fA = ais.find((i) => i !== fB);
-      const from = by ? by.id : g.cities.find((c) => c.faction === fB).id;
-      for (const id of g.cities[from].officers) g.officers[id].soldiers ||= 500;
-      for (const id of g.cities[home].officers) g.officers[id].soldiers ||= 500;
-      await io.aiTurn(fA);
-      // the next faction's turn opens and it marches on the player straight away, as core/ai.js attackBranch does
-      io.aiTurn(fB);
-      await new Promise((r) => requestAnimationFrame(r));
-      const w = debug.setupWar(g, { from, to: home, ids: g.cities[from].officers.slice(0, 2), commander: g.cities[from].officers[0], gold: 100, rice: 400 });
-      io.war(w);
-      await new Promise((r) => setTimeout(r, 400));
-      return [...document.querySelectorAll('.aiturn')].map((p) => p.textContent);
-    });
-  } finally { stop(); }
-  assert.deepEqual(left, [], `plaques left: ${left.join(', ')}`);
-});
-
-// An AI war keeps the original's 7.09 s in its three beats (出阵, 战斗中, 胜利): the standards march, clash and one
-// falls, and in the last beat the city flashes under 攻陷 / 守住 (playtest of 2026-10-31, F11). A 旱灾 / 洪水 shows the struck land, someone else's within the
+// An AI war keeps the original's 7.09 s in its three beats (出阵, 战斗中, 胜利): its window plays the three pictures
+// beside the board, and in the last beat the city flashes under 攻陷 / 守住 (playtest of 2026-10-31, F11). A 旱灾 / 洪水 shows the struck land, someone else's within the
 // original's 4.76 s (F09).
 test('an AI war ends with its city flashing the outcome, 7.09 s in all', async () => {
   const r = await page.evaluate(async () => {
     const { g, io } = window.__game, fs = g.factions.filter((f) => f.ruler != null && f.id !== g.player);
-    const city = g.cities.find((c) => c.faction === fs[1].id).id, from = window.__game.G.data().cities[city].roads[0], t0 = performance.now(), seen = new Set(), words = [];
+    const city = g.cities.find((c) => c.faction === fs[1].id).id, from = window.__game.G.data().cities[city].roads[0], t0 = performance.now(), seen = new Set(), words = [], scenes = [];
     const { scene } = window.__game.strategy, objs = scene.children.length;
-    let most = 0;
+    let box = null;
     const watch = setInterval(() => {
-      const n = document.querySelector('.ctag.news'); if (n) seen.add(n.dataset.news);
+      const ns = [...document.querySelectorAll('.ctag.news')].map((n) => n.dataset.news).sort().join('|'), w0 = document.querySelector('.aiwar')?.textContent; if (ns && w0) seen.add(`${w0.slice(-3)}:${ns}`);
       const w = document.querySelector('.aiwar')?.textContent; if (w && w !== words.at(-1)) words.push(w);
-      most = Math.max(most, scene.children.length - objs);
+      const v = document.querySelector('.vig.aiwin'); if (v && v.dataset.scene !== scenes.at(-1)) scenes.push(v.dataset.scene);
+      if (v && !box) { const b = v.getBoundingClientRect(), c = window.__game.strategy.screenAtRest(city); box = { left: b.left, right: b.right, top: b.top, bottom: b.bottom, cities: [c, window.__game.strategy.screenAtRest(from)].map((p) => [p.x, p.y]) }; }
     }, 30);
     await io.event({ type: 'autobattle', war: { attacker: fs[0].id, defender: fs[1].id, city, from, att: { ids: [fs[0].ruler] } }, res: { attWins: false } });
     clearInterval(watch);
-    await new Promise((r) => setTimeout(r, 1200)); // the last dust settles, the rings fade
-    return { total: performance.now() - t0 - 1200, seen: [...seen], words, most, left: scene.children.length - objs, att: window.__game.G.factionName(window.__game.g, fs[0].id), def: window.__game.G.factionName(window.__game.g, fs[1].id), plaques: document.querySelectorAll('.aiwar').length };
+    await new Promise((r) => setTimeout(r, 1200)); // the outcome's rings fade
+    return { total: performance.now() - t0 - 1200, seen: [...seen], words, left: scene.children.length - objs, att: window.__game.G.factionName(window.__game.g, fs[0].id), def: window.__game.G.factionName(window.__game.g, fs[1].id), plaques: document.querySelectorAll('.aiwar').length, scenes, box, windows: document.querySelectorAll('.vig.aiwin').length };
   });
+  // The original's window on the map plays its three pictures in turn, where it covers neither city.
+  assert.deepEqual(r.scenes, ['sortie', 'aiwar-clash', 'aiwar-victory']); assert.equal(r.windows, 0, 'the window closed');
+  for (const [x, y] of r.box.cities) assert.ok(x < r.box.left || x > r.box.right || y < r.box.top || y > r.box.bottom, `window ${['left', 'right', 'top', 'bottom'].map((k) => Math.round(r.box[k])).join(' ')} over a city at ${Math.round(x)},${Math.round(y)}`);
   assert.ok(near(r.total, 7090, 0.1), `took ${Math.round(r.total)} ms`);
-  assert.equal(r.seen.length, 1); assert.match(r.seen[0], /守住$/, 'the defender held it');
+  // From 出阵 on, the city that marches and the one struck are marked (D200); the outcome alone is left in the last beat.
+  const marks = [`${r.att}军出兵`, `${r.def}军守城`].sort().join('|');
+  assert.deepEqual(r.seen, [`军出阵:${marks}`, `战斗中:${marks}`, `军胜利:${r.def}军守住`], 'the defender held it');
   // The original's three captions in turn: 出阵 and 战斗中 for the attacker, 胜利 for the winner.
   assert.deepEqual(r.words, [`${r.att}军出阵`, `${r.att}军战斗中`, `${r.def}军胜利`]);
-  assert.ok(r.most >= 2, 'the two standards stood on the board'); assert.equal(r.left, 0, 'and were cleared after'); assert.equal(r.plaques, 0);
+  assert.equal(r.left, 0, 'nothing left on the board'); assert.equal(r.plaques, 0);
 });
-// A war stepped by hand on the 3D map, all in one evaluate, so the frame loop cannot get a tick in between.
-const steppedWar = (script) => page.evaluate((script) => {
-  const { g, G, strategy } = window.__game, fs = g.factions.filter((f) => f.ruler != null && f.id !== g.player), to = g.cities.find((c) => c.faction === fs[1].id).id;
-  const w = strategy.aiWar({ from: G.data().cities[to].roads[0], to, att: fs[0].id, def: fs[1].id, attName: 'a', defName: 'b' });
-  try { return new Function('w', script)(w); } finally { w.dispose(); }
-}, script);
-
-test('an AI war\'s clash strikes from its first moment, the march\'s clock long gone', async () => {
-  const r = await steppedWar(`
-    w.march(2360); for (let t = 0; t < 2.36; t += 0.1) w.tick(0.1);
-    const settled = w.debug(); w.clash(2360); const before = settled.dust; w.tick(0.03); const first = w.debug();
-    const rings = [first.rings]; for (let t = 0; t < 1; t += 0.1) { w.tick(0.1); rings.push(w.debug().rings); }
-    return { dust: first.dust, before, rings };`);
-  assert.ok(r.dust >= r.before + 4, `the first blow's dust and sparks at once: ${r.before} then ${r.dust}`);
-  assert.ok(r.rings[0] >= 1, 'with its ring');
-  assert.ok(r.rings.at(-1) >= 1, 'and more through the clash');
+// Skipped in its first beat (Enter), the war takes its 出兵 and 守城 badges down with its window (D200).
+test('an AI war skipped at 出阵 leaves no badge on either city', async () => {
+  const r = await page.evaluate(async () => {
+    const { g, io } = window.__game, fs = g.factions.filter((f) => f.ruler != null && f.id !== g.player);
+    const city = g.cities.find((c) => c.faction === fs[1].id).id, from = window.__game.G.data().cities[city].roads[0];
+    const done = io.event({ type: 'autobattle', war: { attacker: fs[0].id, defender: fs[1].id, city, from, att: { ids: [fs[0].ruler] } }, res: { attWins: false } });
+    await new Promise((r) => setTimeout(r, 900));
+    const up = document.querySelectorAll('.ctag.news').length;
+    dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' })); await done;
+    return { up, left: document.querySelectorAll('.ctag.news').length };
+  });
+  assert.equal(r.up, 2, 'both cities marked in the first beat'); assert.equal(r.left, 0, 'none left after the skip');
 });
-
-test('a winning attacker rides in from where his last lunge left him, with no step or snap', async () => {
-  const r = await steppedWar(`
-    w.march(100); w.clash(1000); w.tick(0.1); // the top of his first lunge
-    const lunged = w.debug(); w.end(true, 2360); w.tick(0.016);
-    return { lunged, next: w.debug() };`);
-  const step = Math.hypot(r.next.a.x - r.lunged.a.x, r.next.a.z - r.lunged.a.z);
-  assert.ok(step < 0.06, `a frame's step on the board, his ride forward at most (back to his mark is 0.3): ${step}`);
-  assert.notEqual(r.lunged.a.lean, 0, 'he was leaning into the blow');
-  assert.ok(Math.abs(r.next.a.lean - r.lunged.a.lean) < 0.02, `and straightens by degrees: ${r.lunged.a.lean} then ${r.next.a.lean}`);
-});
-
 // The board as baked (tools/blender_sandtable.py): the sea shows nowhere but the sea, and no river stops short of it.
 test('no ground sinks under the sea plane away from the sea, and 交州\'s river reaches the sea', () => {
   const dir = new URL('../assets/ai/sandtable/board/', import.meta.url), meta = JSON.parse(readFileSync(new URL('board.json', dir))), bin = readFileSync(new URL('height.bin', dir));
@@ -475,6 +459,35 @@ test('the procedural board restores its cavity shading when territory is turned 
     assert.ok(result.changed && result.restored && !result.on);
     assert.deepEqual(p.errors, []);
   } finally { await p.context().close(); }
+});
+
+// The bug from the 2026-10-29 playtest: one faction's plaque was still fading out (200 ms) when the next one
+// attacked the player at once, and the war screen took away the fading plaque instead of the attacker's, which
+// then stayed over the 白兵 orders. Run last on the shared page: it leaves the page on the war screen, and
+// a test after it on this page meets its 布阵 screen with the city tags gone (the 洪水 one did, 2026-12-04: docs/dev/pitfalls/tests.md).
+test('when an AI faction attacks the player right after another\'s turn, no 战略中 stays over the war', async () => {
+  const stop = closeMessages(page);
+  let left;
+  try {
+    left = await page.evaluate(async () => {
+      const { g, G, io, debug } = window.__game, P = g.player, home = g.factions[P].city;
+      const ais = g.factions.map((x, i) => i).filter((i) => i !== P && g.factions[i] && !g.factions[i].dead && g.cities.some((c) => c.faction === i));
+      const by = G.roads(home).map((c) => g.cities[c]).find((c) => ais.includes(c.faction) && c.officers.length);
+      const fB = by ? by.faction : ais[0], fA = ais.find((i) => i !== fB);
+      const from = by ? by.id : g.cities.find((c) => c.faction === fB).id;
+      for (const id of g.cities[from].officers) g.officers[id].soldiers ||= 500;
+      for (const id of g.cities[home].officers) g.officers[id].soldiers ||= 500;
+      await io.aiTurn(fA);
+      // the next faction's turn opens and it marches on the player straight away, as core/ai.js attackBranch does
+      io.aiTurn(fB);
+      await new Promise((r) => requestAnimationFrame(r));
+      const w = debug.setupWar(g, { from, to: home, ids: g.cities[from].officers.slice(0, 2), commander: g.cities[from].officers[0], gold: 100, rice: 400 });
+      io.war(w);
+      await new Promise((r) => setTimeout(r, 400));
+      return [...document.querySelectorAll('.aiturn')].map((p) => p.textContent);
+    });
+  } finally { stop(); }
+  assert.deepEqual(left, [], `plaques left: ${left.join(', ')}`);
 });
 
 test('no page errors', () => assert.deepEqual(page.errors, []));

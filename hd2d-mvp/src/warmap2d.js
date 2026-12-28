@@ -7,18 +7,19 @@
 // The HUD sits in a strip above and a strip below the map (body.flat2d in ui.css), never over it.
 import { painter, MR } from './warplate.js';
 import { W, H, FOREST, RIVER, MOUNT, CASTLE } from './core/field.js';
-import { name, data } from './core/game.js';
+import { name, maxHp } from './core/game.js';
 import { createSky2d } from './skyfx2d.js';
 import { rng } from './pixel.js';
 import { PHONE, TOUCH, FLAT_DPR, margins } from './phone.js';
 import { labelK } from './labelsize.js';
+import { t } from './core/i18n.js';
 
 const KIND = ['forest', 'sand', 'grass', 'river', 'hill', 'castle'];
 // px kept for the HUD strips (ui.css body.flat2d). Under 1200 px the foe's card stacks as a strip above ours (ui.css .unitpanel.compare), so the bottom strip is that much taller.
 // A phone has no strips (src/phone.css): the board takes the whole height and the HUD floats in the corners over it; the
 // player drags and pinches the board to bring a cell out from under a corner.
 export const FLAT_INSET = PHONE ? { top: 4, get bottom() { return Math.max(4, margins().b - 4); }, get side() { return Math.min(margins().l, margins().r); } }
-  : { top: 46, get bottom() { return innerWidth <= 1200 ? 196 : 128; }, side: 12 };
+  : { top: 46 /* at least: setInsets() below, as the bar takes more lines */, get bottom() { return innerWidth <= 1200 ? 196 : 128; }, side: 12 };
 
 // --- The painted map ---
 export function paintFlatMap(G, field, { px = 80 } = {}) {
@@ -136,7 +137,7 @@ const MARK = { move: ['rgba(255, 184, 31, 0.13)', 'rgba(255, 196, 60, 1)', 'rgba
   deploy: ['rgba(77, 255, 184, 0.14)', 'rgba(120, 255, 205, 1)', 'rgba(170, 255, 220, 0.3)'], path: ['rgba(255, 220, 120, 0.34)', 'rgba(255, 242, 200, 1)'] };
 const SIDE = { attacker: ['#2f5cc4', '#9cc2ff'], defender: ['#b8322c', '#ffb0a0'] };
 // The ground view's plaques by terrain (FOREST…CASTLE, then a village): the manual's name, an edge in its colour.
-const GROUND = [['林', '#5fae4a'], ['沙', '#d8b46a'], ['平', '#b8d878'], ['河', '#5aa8e8'], ['山', '#b08860'], ['城', '#b8b0c0'], ['村', '#e8a040']];
+const GROUND = [['forest', '#5fae4a'], ['sand', '#d8b46a'], ['plain', '#b8d878'], ['river', '#5aa8e8'], ['mountain', '#b08860'], ['castle', '#b8b0c0'], ['village', '#e8a040']]; // map.cell_<kind>
 
 // war: the war view's API (src/warview.js); G: its painted materials. Returns the same API with the drawing,
 // the camera and the pointer replaced; the 3D scene is not drawn at all.
@@ -159,7 +160,7 @@ export function flatten(war, G, blankScene) {
   const sky = createSky2d(); let skyT;
   const thin = new Map(); // each general's eased opacity while he covers the hovered cell
   const shift = new Map(); // each general's plaque, eased off its own place out of a neighbour's way (draw)
-  let plateRects = []; // the plaques as last drawn, for the tests: { id, x, y, w, h, up }
+  let plateRects = []; // the plaques as last drawn, for the tests: { id, x, y, w, h, up, hp (the 体力 bar's fill, 0–1) }
   function layout() {
     const dpr = Math.min(FLAT_DPR, devicePixelRatio || 1), vw = innerWidth, vh = innerHeight;
     cv.width = vw * dpr; cv.height = vh * dpr; cv.style.width = `${vw}px`; cv.style.height = `${vh}px`;
@@ -341,7 +342,8 @@ export function flatten(war, G, blankScene) {
     // cell's upper left corner, under the generals.
     const fsV = Math.round(Math.max(10, ch * 0.36) * LK); g.font = `${fsV}px "Noto Serif SC", serif`; g.textBaseline = 'middle'; g.textAlign = 'center';
     for (const v of s.villages) {
-      const X = ox + v.x * c + 2, Y = oy + v.y * ch + 2, w = fsV + 6, hh = fsV + 4;
+      // A sign of one glyph is square; a word (English) is as wide as it reads.
+      const X = ox + v.x * c + 2, Y = oy + v.y * ch + 2, w = [...v.icon].length > 1 ? Math.ceil(g.measureText(v.icon).width) + 8 : fsV + 6, hh = fsV + 4;
       g.fillStyle = 'rgba(12, 9, 5, 0.72)'; g.fillRect(X, Y, w, hh);
       g.strokeStyle = 'rgba(214, 178, 108, 0.85)'; g.lineWidth = 1; g.strokeRect(X + 0.5, Y + 0.5, w - 1, hh - 1);
       g.fillStyle = '#f4e8cc'; g.fillText(v.icon, X + w / 2, Y + hh / 2 + 1);
@@ -353,14 +355,14 @@ export function flatten(war, G, blankScene) {
     // could not be seen): he gets a ring of the mark's colour round his disc and the same colour on his plaque.
     const aimed = new Map(s.marks.filter((m) => m.kind === 'strat' || m.kind === 'attack').map((m) => [`${m.x},${m.y}`, MARK[m.kind][1]]));
     const aimOf = (v) => aimed.get(`${Math.round(v.x)},${Math.round(v.y)}`);
-    const all = document.body.classList.contains('alt-held'), D = data();
+    const all = document.body.classList.contains('alt-held');
     const here = (v, p) => p && Math.round(v.x) === p.x && Math.round(v.y) === p.y;
     const fs = Math.round(Math.max(11, c * 0.26) * LK), pad = Math.max(3, Math.round(fs * 0.3)), tall = c * 1.65;
     // Every plaque laid out first (drawn last): the hover below asks what each general covers.
     const plate = new Map();
     for (const v of units) {
       const o = field.O(v.u.id), full = all || s.sel === v.u || here(v, s.hover);
-      const label = `${v.u.commander ? '★' : ''}${name(v.u.id)}`, stats = `兵${o.soldiers}　体${o.hp}`, sf = Math.round(fs * 0.86);
+      const label = `${v.u.commander ? '★' : ''}${name(v.u.id)}`, stats = t('war.tag_stats', { troops: o.soldiers, hp: o.hp }), sf = Math.round(fs * 0.86);
       g.font = `bold ${fs}px "Noto Serif SC", serif`; let tw = g.measureText(label).width;
       if (full) { g.font = `${sf}px "Noto Serif SC", serif`; tw = Math.max(tw, g.measureText(stats).width); }
       // 奇门遁甲's day count (or that 诸葛亮 is gone) as a small violet line under the name, and a 虚兵 / 连环 hold as an amber
@@ -369,7 +371,7 @@ export function flatten(war, G, blankScene) {
       g.font = `${cf}px "Noto Serif SC", serif`; for (const [t] of chip) tw = Math.max(tw, g.measureText(t).width);
       const w = Math.max(c * 0.78, tw + pad * 2), bars = 3 + 2 + 3, hh = fs + chip.length * (cf + 1) + pad + bars + (full ? sf + pad : 0) + pad;
       const cx = ox + (v.x + 0.5) * c, head = oy + (v.y + 0.78) * ch - v.lift * c - c * 1.3;
-      plate.set(v, { o, full, label, stats, sf, chip, cf, w, hh, bars, cx, X: Math.round(cx - w / 2) + 0.5, Y: Math.round(head - hh - 2) + 0.5 });
+      plate.set(v, { o, max: Math.max(1, maxHp(o, v.u.id)), full, label, stats, sf, chip, cf, w, hh, bars, cx, X: Math.round(cx - w / 2) + 0.5, Y: Math.round(head - hh - 2) + 0.5 });
     }
     // Reading the ground under the generals (playtest of 2026-10-31, F04). The ground view (app.js terrainView: T
     // held or the 地形 button) eases in; and under the pointer, a general whose figure or plaque covers the hovered
@@ -405,7 +407,7 @@ export function flatten(war, G, blankScene) {
       const mx = Math.round(sh.x), my = Math.round(sh.y);
       p.headX = p.cx; p.headY = p.Y + p.hh; p.cx += mx; p.X += mx; p.Y += my; p.up = -my;
     }
-    plateRects = shown.map((v) => { const p = plate.get(v); return { id: v.u.id, x: p.X, y: p.Y, w: p.w, h: p.hh, up: p.up }; });
+    plateRects = shown.map((v) => { const p = plate.get(v); return { id: v.u.id, x: p.X, y: p.Y, w: p.w, h: p.hh, up: p.up, hp: Math.min(1, p.o.hp / p.max) }; });
     const hv = s.hover && { x0: ox + (s.hover.x + 0.15) * c, x1: ox + (s.hover.x + 0.85) * c, y0: oy + (s.hover.y + 0.15) * ch, y1: oy + (s.hover.y + 0.85) * ch };
     const hits = (r) => !!hv && r.x0 < hv.x1 && r.x1 > hv.x0 && r.y0 < hv.y1 && r.y1 > hv.y0;
     for (const v of units) {
@@ -461,7 +463,7 @@ export function flatten(war, G, blankScene) {
     for (const v of [...units].sort((a, b) => (s.sel === a.u) - (s.sel === b.u))) {
       const a = v.opacity * (thin.get(v.u) ?? 1) * (1 - tv);
       if (v.opacity < 0.5 || a < 0.02) continue;
-      const [col, lit] = SIDE[v.side], { o, full, label, stats, sf, chip, cf, w, hh, bars, cx, X, Y } = plate.get(v), max = D.officers[v.u.id]?.hp || o.hp || 1;
+      const [col, lit] = SIDE[v.side], { o, max, full, label, stats, sf, chip, cf, w, hh, bars, cx, X, Y } = plate.get(v);
       g.globalAlpha = a;
       const pl = plate.get(v);
       if (pl.up > 2) { // stepped up: the leader back to his head
@@ -500,11 +502,12 @@ export function flatten(war, G, blankScene) {
     if (tv > 0.01) {
       const cells = new Set(s.hover ? [`${s.hover.x},${s.hover.y}`] : []);
       for (const v of units) { const x = Math.round(v.x), y = Math.round(v.y); for (let d = 0; d < 3 && y - d >= 0; d++) cells.add(`${x},${y - d}`); }
-      const fsT = Math.round(Math.max(11, ch * 0.34) * LK), w = fsT + 10, hh = fsT + 6;
+      const fsT = Math.round(Math.max(11, ch * 0.34) * LK), hh = fsT + 6;
       g.font = `bold ${fsT}px "Noto Serif SC", serif`;
       for (const key of cells) {
         const [x, y] = key.split(',').map(Number), X = ox + x * c, Y = oy + y * ch;
-        const t = field.villages.some((q) => q.x === x && q.y === y) ? 6 : field.terr(x, y), [glyph, tint] = GROUND[t];
+        const kind = field.villages.some((q) => q.x === x && q.y === y) ? 6 : field.terr(x, y), [cell, tint] = GROUND[kind], glyph = t(`map.cell_${cell}`);
+        const w = [...glyph].length > 1 ? Math.ceil(g.measureText(glyph).width) + 10 : fsT + 10; // a glyph's chip is square, a word's as wide as it reads
         g.globalAlpha = tv * 0.6; g.strokeStyle = '#fff0c8'; g.lineWidth = 1; g.strokeRect(X + 1.5, Y + 1.5, c - 3, ch - 3);
         const PX = Math.round(X + (c - w) / 2) + 0.5, PY = Math.round(Y + (ch - hh) / 2) + 0.5;
         g.globalAlpha = tv;
@@ -632,6 +635,7 @@ export function flatten(war, G, blankScene) {
     orbit() {}, zoom(d, ndc) { if (TOUCH) zoomAt(d, ndc); }, pan() {}, resetView() { if (TOUCH) { view.z = 1; view.x = view.y = 0; place(); } }, frame() {}, overview() { war.overview(); },
     ...(TOUCH ? { slide, centreOn } : {}),
     rotate: undefined, turn: undefined, turnEnd: undefined, tactical: undefined, viewState: undefined, dof: undefined, setTerrainView: undefined, // the flat map has no turn, zoom step or overview of its own
-    setInsets() {},
+    // The war bar's bottom edge as it stands (app.js frameWar): the board starts under it however many lines it takes. 0: the bar is away (a cut-in).
+    setInsets(top) { const v = Math.max(46, Math.ceil(top)); if (PHONE || !top || v === FLAT_INSET.top) return; FLAT_INSET.top = v; place(); },
   });
 }

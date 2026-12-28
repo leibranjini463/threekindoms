@@ -3,7 +3,7 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { startGame, newCampaign, closeMessages, skipIntro, saveCampaign, timeScale } from './game.mjs';
+import { startGame, newCampaign, closeMessages, skipIntro, saveCampaign, timeScale, waitForStrategyFrame } from './game.mjs';
 
 const board = JSON.parse(readFileSync(new URL('../assets/ai/sandtable/flat/board.json', import.meta.url)));
 const territoryCells = () => {
@@ -19,16 +19,19 @@ let game, page;
 before(async () => { game = await startGame({ width: 1440, height: 900 }); page = await game.open('&flat', { clock: true }); await newCampaign(page, '董卓'); }, { timeout: 180000 });
 after(() => game?.close());
 
-const view = () => page.evaluate(() => window.__game.strategy.viewState());
-// The view has stopped easing.
-const settled = async () => {
-  let a = await view(), still = 0;
+const view = (p = page) => p.evaluate(() => window.__game.strategy.viewState());
+// The view has stopped easing and the complete frame has been drawn.
+const settled = async (p = page) => {
+  let a = await view(p), still = 0;
   for (let i = 0; i < 60; i++) {
-    await page.waitForTimeout(80);
-    const b = await view();
+    await p.waitForTimeout(80);
+    const b = await view(p);
     // Twice running: one long frame under the first read looks like a stop.
     still = Math.abs(a.k - b.k) < 1e-4 && Math.abs(a.x - b.x) < 0.2 && Math.abs(a.y - b.y) < 0.2 ? still + 1 : 0;
-    if (still === 2) return b;
+    if (still === 2) {
+      await waitForStrategyFrame(p);
+      return view(p);
+    }
     a = b;
   }
   throw new Error('the view never settled');
@@ -37,7 +40,7 @@ const same = (a, b, what) => assert.ok(Math.abs(a.k - b.k) < 1e-3 && Math.abs(a.
 const zoomAllOut = async () => { await page.evaluate(() => window.__game.strategy.zoom(99999)); return settled(); };
 const zoomAllIn = async () => { await page.evaluate(() => window.__game.strategy.zoom(-99999)); return settled(); };
 // Some spot of the bare map, away from the tags and the HUD.
-const bareSpot = () => page.evaluate(() => {
+const bareSpot = (p = page) => p.evaluate(() => {
   const cv = window.__game.debug.renderer.domElement;
   for (let y = 200; y < innerHeight - 100; y += 37) for (let x = 200; x < innerWidth - 200; x += 41) if (document.elementFromPoint(x, y) === cv) return { x, y };
   return null;
@@ -652,150 +655,27 @@ test('at 1024×600 the board, the tags and the hits all follow the new size', as
   await page.setViewportSize({ width: 1440, height: 900 });
 });
 
-// ---- The AI war's standards and the sky (the last layers of draw()).
-// A war stepped by hand, all in one evaluate, so the frame loop cannot get a tick in between. `script` runs in the page: script(s, w, dbg).
-const stepped = (script, arg) => page.evaluate(({ script, arg }) => {
-  const s = window.__game.strategy, dbg = () => s.flatDebug().aiWar;
-  return new Function('s', 'dbg', 'arg', script)(s, dbg, arg);
-}, { script, arg });
-const WAR = `const w = s.aiWar({ from: arg.from, to: arg.to, att: 2, def: 3, attName: '袁绍', defName: '曹操' });`;
-const roadOf = (a, b) => { const r = board.roads.find((q) => (q.a === a && q.b === b) || (q.a === b && q.b === a)), p = []; for (let i = 0; i < r.p.length; i += 2) p.push([r.p[i], r.p[i + 1]]); return r.a === a ? p : p.reverse(); };
-const offRoad = (pts, x, y) => Math.min(...pts.map(([a, b]) => Math.hypot(a - x, b - y)));
+// ---- An AI war's view: nothing marches on the board (the war plays in its window, vignette.js warWindow); the march frames the two cities and the view holds there.
+const WAR_NOW = `window.__w = window.__game.strategy.aiWar({ from: 12, to: 8, att: 2, def: 3, attName: '袁绍', defName: '曹操' });`;
+const goalOf = (v) => ({ k: v.k, cx: (720 - v.x) / v.k, cy: (450 - v.y) / v.k });
 
-test('march: the attacker\'s standard rises at his city and goes down the road, the defender\'s not up yet', async () => {
+test('an AI war\'s view: the march frames the two cities, the clash and the outcome stay there, and the player gets his view back', async () => {
   await bare();
-  const r = await stepped(`${WAR}
-    w.march(2000); const a = dbg(); w.tick(0.1); const risen = dbg(); const seen = [];
-    for (let i = 0; i < 18; i++) { w.tick(0.1); seen.push(dbg().a); }
-    const out = { stage: a.stage, start: a.a, alpha0: a.a.alpha, alpha: risen.a.alpha, seen, d: dbg().d, dust: dbg().dust, cloth: dbg().cloth };
-    w.dispose(); return out;`, { from: 12, to: 8 });
-  const pts = roadOf(12, 8);
-  assert.equal(r.stage, 'march');
-  assert.ok(Math.hypot(r.start.x - pts[0][0], r.start.y - pts[0][1]) < 2, `starts at his city: ${JSON.stringify(r.start)}`);
-  assert.equal(r.alpha0, 0); assert.ok(r.alpha > 0.2 && r.alpha < 0.5, `rises: ${r.alpha}`); assert.equal(r.seen.at(-1).alpha, 1);
-  assert.equal(r.d.shown, false, 'the defender stands up at the clash');
-  for (const p of r.seen) assert.ok(offRoad(pts, p.x, p.y) < 40, `on the road: ${JSON.stringify(p)}`);
-  const left = (p) => Math.hypot(p.x - pts.at(-1)[0], p.y - pts.at(-1)[1]);
-  assert.ok(left(r.seen.at(-1)) < left(r.start) * 0.7, 'and well along it');
-  assert.ok(left(r.seen.at(-1)) > 40, 'short of the walls');
-  assert.ok(r.dust > 0 && r.dust < 20, `dust at its heels, restrained: ${r.dust}`);
-  assert.ok(r.cloth >= 28, `the cloth reads at the whole board: ${r.cloth} px wide`);
-});
-
-test('clash: both standards up before the walls, far enough apart to read, lunging in turn', async () => {
-  await bare();
-  const r = await stepped(`${WAR}
-    w.march(100); w.clash(2400); const leans = [], gaps = [];
-    for (let i = 0; i < 24; i++) { w.tick(0.1); const d = dbg(); leans.push([d.a.lean, d.d.lean]); gaps.push(Math.hypot(d.a.x - d.d.x, d.a.y - d.d.y) * s.viewState().k); }
-    const out = { stage: dbg().stage, d: dbg().d, leans, gaps, dust: dbg().dust, cloth: dbg().cloth, pulses: s.flatDebug().pulses };
-    w.dispose(); return out;`, { from: 12, to: 8 });
-  assert.equal(r.stage, 'clash'); assert.equal(r.d.shown, true); assert.equal(r.d.alpha, 1);
-  assert.ok(r.leans.some(([a]) => a !== 0) && r.leans.some(([, d]) => d !== 0), 'each lunges');
-  assert.ok(r.leans.every(([a, d]) => !(a && d)), 'in turn');
-  assert.ok(Math.min(...r.gaps) >= r.cloth * 0.6, `the standards stay apart on screen: ${Math.min(...r.gaps)} for a cloth of ${r.cloth}`);
-  assert.ok(r.dust > 0); assert.ok(r.pulses > 0, 'rings off the fight');
-});
-
-for (const wins of [true, false]) test(`end: the loser's standard falls away from the winner; ${wins ? 'a winning attacker rides in' : 'a held city keeps its standard'}`, async () => {
-  await bare();
-  const r = await stepped(`${WAR}
-    w.march(100); w.clash(100); w.tick(0.3); const before = dbg();
-    w.end(arg.wins, 2000); const trace = [];
-    for (let i = 0; i < 20; i++) { w.tick(0.1); const d = dbg(); trace.push({ a: d.a, d: d.d }); }
-    const out = { stage: dbg().stage, before, trace }; w.dispose(); return out;`, { from: 12, to: 8, wins });
-  assert.equal(r.stage, 'end');
-  const loser = wins ? 'd' : 'a', winner = wins ? 'a' : 'd', at = (t) => r.trace[Math.round(t * 10) - 1];
-  const away = Math.sign(r.before[loser].x - r.before[winner].x) || 1;
-  assert.ok(Math.abs(at(0.6)[loser].lean) > 1.4, `falls over: ${at(0.6)[loser].lean}`);
-  assert.equal(Math.sign(at(0.3)[loser].lean), away, 'away from the winner');
-  assert.equal(at(1.1)[loser].alpha, 0, 'and is gone');
-  assert.equal(at(0.5)[winner].lean, 0); assert.equal(at(1.5)[winner].alpha, 1, 'the winner stands');
-  assert.ok(at(2)[winner].alpha < 0.05, `until the end: ${at(2)[winner].alpha}`);
-  const to = city(8), rode = Math.hypot(at(1)[winner].x - to.cx, at(1)[winner].y - to.cy);
-  if (wins) assert.ok(rode < 3, `rides into the city: ${rode}`); else assert.ok(rode > 20, `holds before the walls: ${rode}`);
-});
-
-test('the clash\'s dust and rings start with the clash, however long the march ran, and go on through it', async () => {
-  await bare();
-  const r = await stepped(`${WAR}
-    w.march(2360); for (let i = 0; i < 24; i++) w.tick(0.1);
-    w.clash(2360); const seen = []; let p = s.flatDebug().pulses;
-    for (let i = 0; i < 22; i++) { w.tick(0.1); const q = s.flatDebug().pulses; seen.push(q > p); p = q; }
-    const end = () => { w.dispose(); return seen; }; return end();`, { from: 12, to: 8 });
-  const beats = r.flatMap((on, i) => (on ? [i * 0.1] : []));
-  assert.ok(beats[0] <= 0.1, `the first blow at once: ${beats}`);
-  assert.ok(beats.length >= 5 && beats.at(-1) > 1.5, `and on through it: ${beats}`);
-});
-
-test('a winning attacker rides in from where his last lunge left him: no step back to his mark', async () => {
-  await bare();
-  const r = await stepped(`${WAR}
-    w.march(100); w.clash(1000); w.tick(0.1); // the top of his first lunge
-    const lunged = dbg().a; w.end(true, 2000); w.tick(0.016); const next = dbg().a; w.dispose(); return { lunged, next };`, { from: 12, to: 8 });
-  const k = (await view()).k, step = Math.hypot(r.next.x - r.lunged.x, r.next.y - r.lunged.y) * k;
-  assert.ok(step < 3, `a frame's step on screen: ${step}`);
-});
-
-test('dispose leaves nothing behind; a new war replaces the last', async () => {
-  await bare();
-  const r = await stepped(`${WAR}
-    w.march(1000); for (let i = 0; i < 8; i++) w.tick(0.1); const during = dbg();
-    const w2 = s.aiWar({ from: 8, to: 12, att: 3, def: 2, attName: '曹操', defName: '袁绍' }); const swapped = dbg();
-    w.dispose(); const still = !!dbg(); // the old one's dispose must not end the new one
-    w2.dispose(); w2.tick(0.1); w2.dispose();
-    return { dust: during.dust, swapped: swapped.dust, still, after: dbg() ?? null, debug: s.flatDebug().dust };`, { from: 12, to: 8 });
-  assert.ok(r.dust > 0); assert.equal(r.swapped, 0, 'the old dust went with it'); assert.equal(r.still, true);
-  assert.equal(r.after, null); assert.equal(r.debug, 0);
-});
-
-test('the cloth bears the surname, a compound one in two characters', async () => {
-  const r = await page.evaluate(async () => {
-    const { COMPOUND } = await import(new URL('src/strategy.js', location.href).href), s = window.__game.strategy, drawn = {};
-    const fill = CanvasRenderingContext2D.prototype.fillText;
-    for (const name of ['曹操', ...COMPOUND.map((c) => `${c}某`)]) {
-      const seen = [];
-      CanvasRenderingContext2D.prototype.fillText = function (t, ...a) { seen.push(t); return fill.call(this, t, ...a); };
-      const w = s.aiWar({ from: 12, to: 8, att: 2, def: 3, attName: name, defName: '刘备' });
-      CanvasRenderingContext2D.prototype.fillText = fill;
-      w.dispose(); drawn[name] = seen;
-    }
-    return { drawn, COMPOUND };
-  });
-  assert.deepEqual(r.COMPOUND, ['公孙', '诸葛', '司马', '夏侯', '皇甫', '太史']);
-  assert.deepEqual(r.drawn['曹操'], ['曹', '刘']);
-  for (const c of r.COMPOUND) assert.deepEqual(r.drawn[`${c}某`], [c[0], c[1], '刘'], c);
-});
-
-for (const [what, from] of [['from === to', 8], ['no road between them', 0], ['no from', null]]) test(`${what}: a straight approach from the south-west`, async () => {
-  await bare();
-  const r = await stepped(`${WAR} w.march(2000); const a = dbg(); for (let i = 0; i < 18; i++) w.tick(0.1); const b = dbg(); w.dispose(); return { a: a.a, b: b.a };`, { from, to: 8 });
-  const c = city(8), [sx, sy] = [c.cx - 2.4 * 110, c.cy + 1.4 * 110 * 0.85];
-  assert.ok(Math.hypot(r.a.x - sx, r.a.y - sy) < 2, `starts south-west of the city: ${JSON.stringify(r.a)}`);
-  const u = ((r.b.x - sx) * (c.cx - sx) + (r.b.y - sy) * (c.cy - sy)) / ((c.cx - sx) ** 2 + (c.cy - sy) ** 2);
-  assert.ok(u > 0 && u < 1, `comes toward it: ${u}`);
-  assert.ok(Math.hypot(r.b.x - (sx + (c.cx - sx) * u), r.b.y - (sy + (c.cy - sy) * u)) < 2, 'in a straight line');
-});
-
-test('the camera: the march keeps the whole board, the clash closes in on the fight, and the player gets his view back', async () => {
-  const v = await bare();
-  await page.evaluate(() => { const s = window.__game.strategy; window.__w = s.aiWar({ from: 12, to: 8, att: 2, def: 3, attName: '袁绍', defName: '曹操' }); window.__w.march(800); });
-  same(await settled(), v, 'the board fits: frame does not move it');
-  await page.evaluate(() => window.__w.clash(800));
-  const close = await settled();
-  assert.ok(close.k > v.k * 1.9, `closer in: ${close.k} from ${v.k}`);
-  const fight = await page.evaluate(() => { const d = window.__game.strategy.flatDebug().aiWar; return { x: (d.a.x + d.d.x) / 2, y: (d.a.y + d.d.y) / 2 }; }), [fx, fy] = toScreen(close, fight.x, fight.y);
-  assert.ok(Math.abs(fx - 720) < 60 && Math.abs(fy - 450) < 80, `on the fight: ${fx}, ${fy}`);
+  await page.evaluate(() => { const s = window.__game.strategy; s.zoom(-99999); s.focusCity(25); });
+  const start = await settled();
+  await page.evaluate((w) => { eval(w); window.__w.march(800); }, WAR_NOW);
+  const framed = await settled();
+  for (const id of [12, 8]) { const [x, y] = toScreen(framed, city(id).cx, city(id).cy); assert.ok(x > 0 && x < 1440 && y > 0 && y < 900, `city ${id} on screen: ${x}, ${y}`); }
+  await page.evaluate(() => { window.__w.clash(800); window.__w.end(true, 800); });
+  same(await settled(), framed, 'the clash and the outcome keep the framing');
+  assert.equal((await dbg()).aiWar.stage, 'end');
   await page.evaluate(() => window.__w.dispose());
-  same(await settled(), v, 'back to the whole board');
+  same(await settled(), start, 'back to his view');
+  assert.equal((await dbg()).aiWar, null);
   await zoomAllOut();
 });
 
-// The player's moves in a show: start where given, run the show with a move at the given beat, end it, and see where the view lands.
-const WAR_NOW = `window.__w = window.__game.strategy.aiWar({ from: 12, to: 8, att: 2, def: 3, attName: '袁绍', defName: '曹操' });`;
-const goalOf = (v) => ({ k: v.k, cx: (720 - v.x) / v.k, cy: (450 - v.y) / v.k });
-const nearGoal = (a, b, what) => assert.ok(Math.hypot(a.cx - b.cx, a.cy - b.cy) < 8, `${what}: ${JSON.stringify([a, b])}`);
-
-test('a pan in the march is his: the clash still closes in, and he gets that place and his zoom back', async () => {
+test('a pan in the war is his: he gets that place and his zoom back', async () => {
   await bare();
   await page.evaluate(() => { const s = window.__game.strategy; s.zoom(-99999); s.focusCity(8); });
   await settled();
@@ -803,63 +683,13 @@ test('a pan in the march is his: the clash still closes in, and he gets that pla
   const before = await settled();
   await page.evaluate(() => window.__game.strategy.pan(-1.5, 0.8)); const panned = goalOf(await settled());
   assert.ok(Math.hypot(panned.cx - goalOf(before).cx, panned.cy - goalOf(before).cy) > 50, 'the pan moved it');
-  await page.evaluate(() => window.__w.clash(800));
-  const fight = goalOf(await settled());
-  assert.ok(Math.hypot(fight.cx - panned.cx, fight.cy - panned.cy) > 30, `the clash goes to the fight: ${JSON.stringify([fight, panned])}`);
-  await page.evaluate(() => window.__w.dispose());
-  const back = await settled();
-  assert.ok(Math.abs(back.k - before.k) < 1e-3, 'his zoom'); nearGoal(goalOf(back), panned, 'his place');
+  await page.evaluate(() => { window.__w.clash(800); window.__w.dispose(); });
+  const back = goalOf(await settled());
+  assert.ok(Math.abs(back.k - before.k) < 1e-3, 'his zoom'); assert.ok(Math.hypot(back.cx - panned.cx, back.cy - panned.cy) < 8, `his place: ${JSON.stringify([back, panned])}`);
   await zoomAllOut();
 });
 
-test('a tap in the clash keeps its place, but a whole-board player still gets the whole board, and so does the next war', async () => {
-  const v = await bare();
-  await page.evaluate((w) => { eval(w); window.__w.march(800); window.__w.clash(800); }, WAR_NOW);
-  await settled();
-  await page.evaluate(() => window.__game.strategy.pan(0.6, 0)); const tapped = goalOf(await settled());
-  await page.evaluate(() => window.__w.dispose());
-  same(await settled(), v, 'the zoom comes back: at the whole board the place cannot show');
-  await page.evaluate(() => window.__game.strategy.zoom(-99999)); // the wish was kept: zoomed in again, the view is where he tapped to
-  nearGoal(goalOf(await settled()), tapped, 'his place is still the wish');
-  await zoomAllOut();
-  await page.evaluate((w) => { eval(w); window.__w.march(800); window.__w.clash(800); window.__w.dispose(); }, WAR_NOW);
-  same(await settled(), v, 'and the next war starts from it and ends on it');
-});
-
-test('a zoom in the clash is his too, and its place comes back on its own', async () => {
-  const v = await bare();
-  // A city near the middle of the board: its place is not cut short by the edge at either zoom.
-  const mid = board.cities.reduce((p, q) => (Math.hypot(q.cx - (x0 + x1) / 2, q.cy - (y0 + y1) / 2) < Math.hypot(p.cx - (x0 + x1) / 2, p.cy - (y0 + y1) / 2) ? q : p));
-  await page.evaluate((id) => { const s = window.__game.strategy; s.zoom(-300); s.focusCity(id); }, mid.id);
-  const start = await settled();
-  await page.evaluate((w) => { eval(w); window.__w.march(800); window.__w.clash(800); }, WAR_NOW);
-  await settled();
-  await page.evaluate(() => window.__game.strategy.zoom(250)); const zoomed = await settled();
-  assert.ok(zoomed.k < v.k * 2 - 0.01 && zoomed.k > start.k * 0.5, `zoomed by hand: ${zoomed.k}`);
-  await page.evaluate(() => window.__w.dispose());
-  const back = await settled();
-  assert.ok(Math.abs(back.k - zoomed.k) < 1e-3, 'his zoom stays'); nearGoal(goalOf(back), goalOf(start), 'the place he had');
-  await zoomAllOut();
-});
-
-test('the standard is painted over the flags and under the tags', async () => {
-  const v = await bare(), c = city(13), [fx, fy] = toScreen(v, c.flag[0], c.flag[1]), probes = [[fx + 2, fy + 4], [fx + 5, fy + 4], [fx + 8, fy + 4]]; // into a city's own flag, the road south from it
-  const flag = await pixels(probes);
-  // Stepped until the cloth hangs over that flag, marching out of the flag's own city, then left up for the frame loop to draw.
-  const at = await stepped(`const w = s.aiWar({ from: 13, to: 22, att: arg.att, def: 3, attName: '袁绍', defName: '曹操' }); window.__w = w; w.march(4000); w.tick(0.4);
-    const v = s.viewState(); for (let i = 0; i < 400 && (dbg().a.y - arg.fy) * v.k < 52; i++) w.tick(0.01);
-    window.__w.tick = () => {}; return dbg().a;`, { fy: c.flag[1], att: 2 });
-  await page.waitForTimeout(120);
-  assert.ok((at.y - c.flag[1]) * v.k >= 50, `under the flag: ${JSON.stringify(at)}`);
-  const over = await pixels(probes);
-  assert.ok(over.every((p, i) => far(p, flag[i]) > 40), `the cloth hides the flag: ${JSON.stringify([flag, over])}`);
-  // The tag of the same city, with the standard at it, still takes the point: the tags are a layer above the canvas.
-  const tag = await page.evaluate(() => { const e = document.querySelectorAll('.flatstrategy .ctag')[13], r = e.getBoundingClientRect(), x = r.x + r.width / 2, y = r.y + r.height / 2, hit = document.elementFromPoint(x, y); return { on: !!hit.closest('.ctag'), same: hit.closest('.ctag') === e, above: !!document.querySelector('.flatstrategy canvas + .labels') }; });
-  assert.deepEqual(tag, { on: true, same: true, above: true });
-  await page.evaluate(() => window.__w.dispose()); await settled();
-  same(await zoomAllOut(), v, 'view restored');
-});
-
+// ---- The sky (the last layer of draw()).
 test('the sky is the month\'s: rain in 五月, snow in 十二月, blossom in 二月, leaves in 十月, clear in 四月', async () => {
   const at = async (m) => { await page.evaluate((m) => window.__game.strategy.setSeason(m, true), m); return (await dbg()).weather; };
   const may = await at(4), apr = await at(3), dec = await at(11), feb = await at(1), oct = await at(9);
@@ -938,36 +768,27 @@ test('rain dims and streaks the picture; a clear month draws nothing over it', a
   await bare();
 });
 
-test('the fight\'s own city lets its tag fade for the clash, and has it back for the outcome', async () => {
-  await bare();
-  const o = (id) => page.evaluate((id) => document.querySelectorAll('.flatstrategy .ctag')[id].style.getPropertyValue('--o'), id);
-  await page.evaluate(() => { window.__w = window.__game.strategy.aiWar({ from: 12, to: 8, att: 2, def: 3, attName: '袁绍', defName: '曹操' }); window.__w.march(800); });
-  await page.waitForTimeout(100); assert.equal(await o(8), '1');
-  await page.evaluate(() => window.__w.clash(800)); await page.waitForTimeout(100);
-  assert.equal(await o(8), '0.3'); assert.equal(await o(12), '1');
-  await page.evaluate(() => window.__w.end(true, 800)); await page.waitForTimeout(100); assert.equal(await o(8), '1');
-  await page.evaluate(() => window.__w.clash(800)); await page.evaluate(() => window.__w.dispose()); await page.waitForTimeout(100); assert.equal(await o(8), '1', 'skipped: back at once');
-  await zoomAllOut();
-});
-
 test('an AI war through the app: its three captions, 7.09 s, the outcome on the city, nothing left', async () => {
   await bare();
   const r = await page.evaluate(async () => {
     const { g, io, strategy } = window.__game, fs = g.factions.filter((f) => f.ruler != null && f.id !== g.player);
-    const city = g.cities.find((c) => c.faction === fs[1].id).id, from = window.__game.G.data().cities[city].roads[0], t0 = performance.now(), words = [], stages = new Set(), seen = new Set();
+    const city = g.cities.find((c) => c.faction === fs[1].id).id, from = window.__game.G.data().cities[city].roads[0], t0 = performance.now(), words = [], stages = new Set(), seen = new Set(), scenes = [];
     const watch = setInterval(() => {
       const w = document.querySelector('.aiwar')?.textContent; if (w && w !== words.at(-1)) words.push(w);
       const d = strategy.flatDebug().aiWar; if (d) stages.add(d.stage);
-      const n = document.querySelector('.ctag.news'); if (n) seen.add(n.dataset.news);
+      const v = document.querySelector('.vig.aiwin'); if (v && v.dataset.scene !== scenes.at(-1)) scenes.push(v.dataset.scene);
+      const ns = [...document.querySelectorAll('.ctag.news')].map((n) => n.dataset.news).sort().join('|'), w0 = document.querySelector('.aiwar')?.textContent; if (ns && w0) seen.add(`${w0.slice(-3)}:${ns}`);
     }, 30);
     await io.event({ type: 'autobattle', war: { attacker: fs[0].id, defender: fs[1].id, city, from, att: { ids: [fs[0].ruler] } }, res: { attWins: false } });
     clearInterval(watch);
-    return { total: performance.now() - t0, words, stages: [...stages], seen: [...seen], left: strategy.flatDebug().aiWar ?? null, att: window.__game.G.factionName(g, fs[0].id), def: window.__game.G.factionName(g, fs[1].id) };
+    return { total: performance.now() - t0, words, stages: [...stages], seen: [...seen], left: strategy.flatDebug().aiWar ?? null, att: window.__game.G.factionName(g, fs[0].id), def: window.__game.G.factionName(g, fs[1].id), scenes };
   });
+  assert.deepEqual(r.scenes, ['sortie', 'aiwar-clash', 'aiwar-victory']);
   assert.ok(Math.abs(r.total - 7090) < 709, `took ${Math.round(r.total)} ms`);
   assert.deepEqual(r.words, [`${r.att}军出阵`, `${r.att}军战斗中`, `${r.def}军胜利`]);
   assert.deepEqual(r.stages, ['march', 'clash', 'end']); assert.equal(r.left, null);
-  assert.equal(r.seen.length, 1); assert.match(r.seen[0], /守住$/);
+  const marks = [`${r.att}军出兵`, `${r.def}军守城`].sort().join('|'); // D200: both cities from 出阵 on
+  assert.deepEqual(r.seen, [`军出阵:${marks}`, `战斗中:${marks}`, `军胜利:${r.def}军守住`]);
   await zoomAllOut();
 });
 
@@ -1103,7 +924,7 @@ test('a frame with only flags and rings moving does not paint the picture again;
 
     // A resize: a new layer the size of the window, with the same picture in it at the new view.
     const sized = await paints(), good = await underAgainst(page, cur);
-    await page.setViewportSize({ width: 1000, height: 640 }); await page.waitForTimeout(400);
+    await page.setViewportSize({ width: 1000, height: 640 }); await settled();
     const small = await page.evaluate(() => { const u = window.__game.strategy.debugUnder(), dpr = devicePixelRatio || 1; return { w: u.width, h: u.height, want: [innerWidth * dpr, innerHeight * dpr] }; });
     assert.deepEqual([small.w, small.h], small.want);
     assert.ok(await paints() > sized, 'a resize');
@@ -1111,13 +932,226 @@ test('a frame with only flags and rings moving does not paint the picture again;
     assert.ok(fit < good * 1.5 + 3, `the picture lies right at the new size: ${good} → ${fit}`);
     await page.setViewportSize({ width: 1440, height: 900 }); await page.waitForTimeout(400);
 
-    const tint = await paints();
-    await zoomAllIn();
-    assert.ok(await paints() > tint, 'a zoom');
+    await settled();
+    let previous = await page.evaluate(() => {
+      const s = window.__game.strategy;
+      return { z: s.pose().z, k: s.viewState().k };
+    });
+    const tint = await paints(), at = await bareSpot(), during = [];
+    await page.mouse.move(at.x, at.y);
+    // Three small inward wheel steps stay within the kept frame's coverage and scale bounds.
+    for (let i = 0; i < 3; i++) {
+      await page.mouse.wheel(0, -70);
+      const motion = await page.waitForFunction((before) => {
+        const s = window.__game.strategy, { z } = s.pose(), { k } = s.viewState(), { underPaints, fastPath } = s.flatDebug();
+        return z > before.z && k > before.k && { z, k, underPaints, fastPath };
+      }, previous);
+      const frame = await motion.jsonValue(); await motion.dispose();
+      previous = { z: frame.z, k: frame.k };
+      during.push(frame);
+    }
+    assert.ok(during.every((f) => f.fastPath && f.underPaints === tint), `each wheel step reuses the kept frame: ${JSON.stringify({ tint, during })}`);
+    await settled();
+    assert.equal(await paints(), tint + 1, 'the settled view rebuilds its complete frame once');
+    await page.waitForTimeout(300);
+    assert.equal(await paints(), tint + 1, 'the kept frame stays put');
     await zoomAllOut();
   } finally {
     await page.evaluate(() => { const { g, strategy: s } = window.__game; s.territory(false); s.debugSky(true); s.setSeason(g.month, true); s.select(null); });
     await page.setViewportSize({ width: 1440, height: 900 });
+  }
+});
+
+// Pointer moves update the view before the canvas composites it.
+const nextFlatFrame = async (p) => {
+  const frames = await p.evaluate(() => window.__game.strategy.flatDebug().visibleFrames);
+  const drawn = await p.waitForFunction((n) => window.__game.strategy.flatDebug().visibleFrames > n, frames);
+  await drawn.dispose();
+};
+
+test('zooming all the way out rebuilds the tinted map once in motion and once at rest', async () => {
+  const p = await game.open('&flat');
+  try {
+    await newCampaign(p, '董卓');
+    await p.evaluate(() => {
+      const { g, strategy: s } = window.__game;
+      s.debugSky(false); s.territory(true); s.select(null); s.setSeason(g.month, true);
+      s.resetView(); s.zoom(-99999);
+      return s.ready();
+    });
+    const paints = () => p.evaluate(() => window.__game.strategy.flatDebug().underPaints);
+    await settled(p);
+    const start = await paints(), { width, height } = p.viewportSize(), whole = fit(width, height);
+    assert.equal((await view(p)).k, whole * 2, 'starts at maximum desktop zoom');
+    await p.evaluate(() => window.__game.strategy.zoom(99999));
+
+    // A scale-bound rebuild also clears fastPath for one frame. Sample near the whole board while the kept frame is still in use.
+    const nearWhole = await p.waitForFunction((whole) => {
+      const s = window.__game.strategy, { fastPath, underPaints } = s.flatDebug();
+      return fastPath && s.viewState().k < whole * 1.001 && { underPaints };
+    }, whole);
+    const { underPaints: during } = await nearWhole.jsonValue(); await nearWhole.dispose();
+    assert.equal(during - start, 1, 'only the scale bound rebuilds during zoom-out');
+    await settled(p);
+    const end = await paints();
+    assert.equal(end, during + 1, 'the whole board rebuilds once at rest');
+    await p.waitForTimeout(300);
+    assert.equal(await paints(), end, 'the kept frame stays put');
+  } finally { await p.context().close(); }
+});
+
+test('dragging past a quarter of the window rebuilds the tinted map during motion', async () => {
+  const p = await game.open('&flat');
+  try {
+    await newCampaign(p, '董卓');
+    await p.evaluate(() => {
+      const { g, strategy: s } = window.__game;
+      s.debugSky(false); s.territory(true); s.select(null); s.setSeason(g.month, true);
+      s.resetView(); s.zoom(-99999);
+      return s.ready();
+    });
+    const frame = () => p.evaluate(() => {
+      const s = window.__game.strategy, { fastPath, underPaints } = s.flatDebug();
+      return { x: s.viewState().x, fastPath, underPaints };
+    });
+    const rest = async () => {
+      await settled(p);
+      const a = await frame();
+      await p.waitForTimeout(300);
+      const b = await frame();
+      assert.ok(!b.fastPath && a.underPaints === b.underPaints, `the complete frame stays put at rest: ${JSON.stringify([a, b])}`);
+      return b;
+    };
+    const start = await rest(), at = await bareSpot(p);
+    assert.ok(at, 'a drag can start on the bare map');
+    const { width } = p.viewportSize(), quarter = width / 4, beforeBound = quarter - 10, distance = 600;
+    const direction = at.x + distance < width ? 1 : -1;
+    await p.mouse.move(at.x, at.y); await p.mouse.down();
+    for (let dx = 10; dx <= distance; dx += 10) {
+      await p.mouse.move(at.x + direction * dx, at.y);
+      await p.waitForTimeout(20);
+      if (dx !== beforeBound && dx !== distance) continue;
+
+      // Sample after a composite of the view reached by this pointer move, with the button still held.
+      await nextFlatFrame(p);
+      const f = await frame(), shifted = (f.x - start.x) * direction;
+      if (dx === beforeBound) {
+        assert.ok(shifted > beforeBound - 20 && shifted < quarter, `the drag is just inside the coverage bound: ${shifted}px`);
+        assert.ok(f.fastPath && f.underPaints === start.underPaints, `the map reuses the tinted frame before the bound: ${JSON.stringify({ start, f })}`);
+      } else {
+        assert.ok(shifted > quarter, `the drag crossed the coverage bound: ${shifted}px`);
+        assert.ok(f.underPaints > start.underPaints, `the map rebuilt before the drag ended: ${JSON.stringify({ start, f })}`);
+      }
+    }
+    await p.mouse.up();
+    await rest();
+  } finally { await p.context().close(); }
+});
+
+async function turnSeasonsDuringDrag(skyOn) {
+  // One-pixel spring and summer pictures: both points should have the same colour throughout the fade.
+  const art = {
+    spring: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGO4IaEBAALkARkUVe+hAAAAAElFTkSuQmCC', 'base64'),
+    summer: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNQ0LgBAAGMASEoT4xzAAAAAElFTkSuQmCC', 'base64'),
+  };
+  const p = await game.open('&flat', { setup: (ctx) => ctx.route(/\/sandtable\/flat\/(spring|summer)\.webp$/, (r) => {
+    const s = r.request().url().match(/(spring|summer)\.webp$/)[1];
+    return r.fulfill({ contentType: 'image/png', body: art[s] });
+  }) });
+  try {
+    await newCampaign(p, '董卓');
+    await p.evaluate((skyOn) => {
+      const s = window.__game.strategy;
+      s.debugSky(skyOn); s.territory(false); s.roads(false); s.select(null); s.hover({ x: 2, y: 2 }); s.highlight(null);
+      s.setSeason(skyOn ? 2 : 1, true); s.resetView(); s.zoom(-99999);
+    }, skyOn);
+    const k = fit(1440, 900) * 2, rest = { k, x: 720 - (x0 + x1) / 2 * k, y: 450 - (y0 + y1) / 2 * k };
+    await p.waitForFunction((v) => {
+      const s = window.__game.strategy, { k, x, y } = s.viewState(), { layers, held } = s.flatDebug();
+      return layers.join() === 'spring' && held.includes('summer') && Math.abs(k - v.k) < 1e-6 && Math.abs(x - v.x) < 0.01 && Math.abs(y - v.y) < 0.01;
+    }, rest);
+    // Older builds used a kept frame without exposing the flag.
+    if (await p.evaluate(() => window.__game.strategy.flatDebug().fastPath === undefined)) await p.waitForTimeout(750);
+    else await waitForStrategyFrame(p);
+    const read = () => p.evaluate((skyOn) => new Promise((resolve) => requestAnimationFrame(() => {
+      const s = window.__game.strategy, cv = document.querySelector('.flatstrategy canvas'), g = cv.getContext('2d'), dpr = cv.width / innerWidth;
+      const [strip, kept] = [24, innerWidth / 2].map((x) => {
+        if (!skyOn) return [...g.getImageData(Math.round(x * dpr), Math.round(96 * dpr), 1, 1).data].slice(0, 3);
+        // Rain streaks and petals cover only a fraction of each patch. Use the median of each RGB channel.
+        const size = Math.round(32 * dpr), rgba = g.getImageData(Math.round((x - 16) * dpr), Math.round(80 * dpr), size, size).data;
+        return [0, 1, 2].map((c) => rgba.filter((_, i) => i % 4 === c).sort()[Math.floor(size * size / 2)]);
+      });
+      const { layers, weather, fastPath } = s.flatDebug();
+      resolve({ strip, kept, x: s.viewState().x, layers: layers.join(), rain: weather.rain, fastPath });
+    })), skyOn);
+    // Six total RGB levels allow for rounding in blending and compositing the cached picture.
+    const tolerance = 6;
+    const agree = (f) => far(f.strip, f.kept) <= tolerance;
+    const spring = await read();
+    if (skyOn) assert.ok(spring.rain > 0.05 && agree(spring), `both patches start over the wet spring picture: ${JSON.stringify(spring)}`);
+    else assert.deepEqual([spring.strip, spring.kept], [[216, 24, 40], [216, 24, 40]], 'both points start over the spring picture');
+    const at = await bareSpot(p), fade = [], summer = [];
+    await p.mouse.move(at.x, at.y); await p.mouse.down();
+    await p.mouse.move(at.x + 96, at.y);
+    if (skyOn) {
+      await nextFlatFrame(p);
+      const wet = await read();
+      assert.ok(wet.x - rest.x > 64 && wet.fastPath && agree(wet), `the exposed strip and the kept wet spring picture match on the fast path: ${JSON.stringify(wet)}`);
+    }
+    await p.evaluate(() => window.__game.strategy.setSeason(4));
+    // Keep moving on the same side of the spring frame's edge. The left point stays in the exposed strip and the middle stays inside.
+    for (let i = 0; i < 360 && summer.length < 6; i++) {
+      await p.mouse.move(at.x + (i % 2 ? 96 : 112), at.y);
+      const f = await read();
+      assert.ok(f.x - rest.x > 64 && f.x - rest.x < 144, `the drag exposes the strip but keeps the middle covered: ${f.x - rest.x}`);
+      const midFade = skyOn ? f.rain > 0.35 && f.rain < 0.65 : f.strip[2] > 80 && f.strip[2] < 176;
+      if (f.layers === 'spring,summer' && midFade) fade.push(f);
+      if (f.layers === 'summer' && (!skyOn || f.rain > 0.7)) summer.push(f);
+    }
+    await p.mouse.up();
+    assert.ok(fade.length && summer.length === 6 && new Set(summer.map((f) => f.x)).size > 1, 'sampled the fade and the summer picture while the drag kept moving');
+    const split = fade.find((f) => !agree(f));
+    assert.equal(split, undefined, `both parts of the visible frame fade together: ${JSON.stringify(split)}`);
+    for (const f of summer) {
+      const changed = skyOn ? far(f.strip, spring.strip) > tolerance : far(f.strip, [32, 40, 216]) <= tolerance;
+      assert.ok(changed && agree(f), `the visible frame is all summer while still dragging: ${JSON.stringify(f)}`);
+    }
+  } finally { await p.context().close(); }
+}
+
+test('the new strip and the kept part of a drag turn seasons together', () => turnSeasonsDuringDrag(false));
+test('the new strip and the kept part of a drag turn seasons together in the rain', () => turnSeasonsDuringDrag(true));
+
+test('a pan during a season fade keeps the exposed strip on the same season', async () => {
+  const month = await page.evaluate(() => window.__game.g.month);
+  const next = ((Math.floor(month / 3) + 1) % 4) * 3;
+  const season = SEASON_OF(next);
+  try {
+    await page.evaluate(() => {
+      const { g, strategy: s } = window.__game;
+      s.territory(true); s.debugSky(false); s.zoom(-99999); s.focusCity(g.factions[g.player].city);
+    });
+    await settled();
+    await page.evaluate((m) => window.__game.strategy.setSeason(m), next);
+    await page.waitForFunction((s) => {
+      const d = window.__game.strategy.flatDebug();
+      return d.layers.at(-1) === s && d.layers.length > 1;
+    }, season, { timeout: 15000 });
+    // The exposed picture layer changes every fade frame. While that is true the cached full frame
+    // must not be reused, or one side of a drag would show the old season and the other the new one.
+    const painted = await page.evaluate(async () => {
+      const s = window.__game.strategy, before = s.flatDebug().underPaints;
+      for (let i = 0; i < 8; i++) {
+        s.slide(2, 0);
+        await new Promise((r) => requestAnimationFrame(r));
+      }
+      return s.flatDebug().underPaints - before;
+    });
+    assert.ok(painted >= 4, `season fade repainted on both sides of the drag: ${painted}`);
+  } finally {
+    await page.evaluate((m) => window.__game.strategy.setSeason(m, true), month);
+    await page.waitForFunction(() => window.__game.strategy.flatDebug().layers.length === 1, null, { timeout: 15000 }).catch(() => {});
+    await page.evaluate(() => { const s = window.__game.strategy; s.territory(false); s.debugSky(true); });
   }
 });
 
@@ -1223,12 +1257,16 @@ test('under the title, which covers the whole window, the pan draws nothing; the
   const p = await openAt('low');
   try {
     await skipIntro(p);
-    const read = () => p.evaluate(() => ({ paints: window.__game.strategy.flatDebug().underPaints, view: window.__game.strategy.viewState() }));
+    const read = () => p.evaluate(() => {
+      const s = window.__game.strategy, { underPaints: paints, visibleFrames } = s.flatDebug();
+      return { paints, visibleFrames, view: s.viewState() };
+    });
     await p.waitForTimeout(800);
     const a = await read();
     await p.waitForTimeout(1500);
     const b = await read();
     assert.equal(b.paints, a.paints, 'nothing painted behind the title');
+    assert.equal(b.visibleFrames, a.visibleFrames, 'nothing composited behind the title');
     assert.ok(Math.hypot(b.view.x - a.view.x, b.view.y - a.view.y) > 0.5, `and the pan still runs: ${JSON.stringify([a.view, b.view])}`);
     // Whenever the title goes, what replaces it covers that frame or the map has been drawn already: check every frame from then on.
     await p.evaluate(() => {
@@ -1828,7 +1866,7 @@ test('under the 3D map the flat map holds no canvases or pictures and does nothi
     f = await flat();
     assert.deepEqual(f.sizes.cv, await p.evaluate(() => [innerWidth, innerHeight].map((v) => v * Math.min(2, devicePixelRatio))), 'the size of the window as it now is');
     assert.deepEqual(f.layers, ['winter']);
-    await p.waitForTimeout(400);
+    await settled(p);
     assert.equal(await p.evaluate(() => document.querySelector('.flatstrategy canvas').style.width), '1024px');
     assert.ok(await underAgainst(p, 'winter') < await underAgainst(p, 'summer') * 0.8, 'winter\'s picture is what is painted');
     const d = await p.evaluate(() => { const d = window.__game.strategy.flatDebug(); return { selected: d.selected, flow: d.flowCount, flags: d.flagColors, tags: document.querySelectorAll('.flatstrategy .ctag').length, shown: getComputedStyle(document.querySelector('.flatstrategy')).display }; });

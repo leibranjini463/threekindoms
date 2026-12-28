@@ -4,27 +4,36 @@
 //      is listed separately and never counts as an edge.
 //   2. src/core/**/*.js imports only other files under src/core/ (no three, no bare package, nothing outside core/).
 //   3. The build and mirror hooks still hit: every WEBP entry of desktop/build-app.mjs (its `in` file exists and holds
-//      ref[0]) and every public.json rule of tools/opensource (file exists, is exported, `from` is found, same
-//      sequential semantics as export.mjs).
+//      ref[0]) and, in the private repository, every public.json rule of tools/opensource works in export order.
 //      Every relative specifier (static or dynamic) must resolve: to a .js under src/, or, for a target outside src/ or not
 //      a .js (../data/x.json, ../assets/...), to a file that exists. Otherwise: `broken import: <from> -> <spec>`.
 //   4. src/zhtable.js (繁體) has every character of the shipped text that 繁體 writes differently (checkZhHant).
-//   5. Command completeness and color-mix() are guarded by tests/dockcommands.test.mjs (needs the browser, so not
-//      re-checked here) and tests/csscompat.test.mjs (pure Node, run it with the changes that touch *.css).
+//   5. No file under src/ but core/game.js reads the ROM template's 体力 (D.officers[id].hp, data().officers[id].hp): the
+//      cap is the record's own once the save editor sets it, so a bar or a check reads it through maxHp(o) (checkTemplateHp,
+//      docs/dev/pitfalls/intended.md). Only the direct read is seen: a template entry held in a variable first is not.
+//   6. data/thanks.txt is well formed and holds every ID credited in a commit subject; every file name the agent docs
+//      (AGENTS.md, docs/dev/) write in backticks is tracked (tools/doc_check.mjs, which lists the allowed exceptions).
+//   7. Command completeness and the old-WebView floor (no color-mix(), :has(), @container or cq* units for Chromium 101) are
+//      guarded by tests/dockcommands.test.mjs (needs the browser, so not re-checked here) and tests/csscompat.test.mjs (pure
+//      Node, run it with the changes that touch *.css or a selector in *.js).
 // Known violations that predate this gate are in ALLOW_* below, each with its reason; only a new one fails, and an
 // entry that no longer matches anything fails too, so the list shrinks as the code is fixed.
 import { existsSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { parseManifest, selected } from './opensource/export.mjs';
+import { checkDocRefs, checkThanks } from './doc_check.mjs';
 
 const HERE = fileURLToPath(new URL('.', import.meta.url));
 const MVP = resolve(HERE, '..');
+// The mirror omits this private directory. A broken exporter in the private tree still fails the gate.
+const mirrorTools = existsSync(new URL('./opensource/', import.meta.url)) ? await import('./opensource/export.mjs') : null;
 
 // Allowed import cycles, as the sorted member list (paths relative to src/) joined by ' | '.
 export const ALLOW_CYCLES = new Map([]);
 // Allowed core imports, 'core/file.js -> specifier'.
 export const ALLOW_CORE = new Map([]);
+// Allowed template-hp reads, 'file.js:line' (relative to src/) -> why.
+export const ALLOW_TEMPLATE_HP = new Map([]);
 
 const STATIC = /^\s*(?:import\s+(?:[^'";]+?\s+from\s+)?|export\s+(?:\{[^}]*\}|\*(?:\s+as\s+\w+)?)\s+from\s+)["']([^"']+)["']/gm;
 const DYNAMIC = /\bimport\s*\(\s*["']([^"']+)["']\s*\)/g;
@@ -124,29 +133,6 @@ export function checkWebp(mvp = MVP) {
   return errors;
 }
 
-// public.json `rename`, applied in order on in-memory copies exactly as export.mjs does: the file must be in the export
-// (manifest.txt selects it, or overlay/ supplies it), `json` rules need valid JSON, text rules need `from` to be found.
-export function checkMirror(mvp = MVP, repoRoot = resolve(mvp, '..')) {
-  const errors = [], dir = join(mvp, 'tools/opensource');
-  const pub = JSON.parse(readFileSync(join(dir, 'public.json'), 'utf8'));
-  const want = parseManifest(readFileSync(join(dir, 'manifest.txt'), 'utf8'));
-  const overlay = join(dir, 'overlay'), texts = new Map();
-  for (const r of pub.rename ?? []) {
-    const over = join(overlay, r.file), src = join(repoRoot, r.file);
-    if (!texts.has(r.file)) {
-      if (existsSync(over)) texts.set(r.file, readFileSync(over, 'utf8'));
-      else if (selected(want, r.file) && existsSync(src)) texts.set(r.file, readFileSync(src, 'utf8'));
-      else { errors.push(`public.json: ${r.file} is not in the export (missing, or manifest.txt does not select it)`); texts.set(r.file, null); }
-    }
-    const s = texts.get(r.file);
-    if (s === null) continue;
-    if (r.json) { try { JSON.parse(s); } catch (e) { errors.push(`public.json: ${r.file} is not valid JSON (${e.message})`); } continue; }
-    if (!s.includes(r.from)) errors.push(`public.json: "${r.from}" not found in ${r.file}`);
-    else texts.set(r.file, s.split(r.from).join(r.to));
-  }
-  return errors;
-}
-
 // 繁體 (系统 → 文字): every character of the shipped text that 繁體 writes differently has its entry in src/zhtable.js, so
 // new text never shows a 简体 character in 繁體. A new word the table lacks is not caught (characters convert one by one
 // there); rebuild the table before a release (docs/dev/release.md).
@@ -160,10 +146,36 @@ export async function checkZhHant(mvp = MVP) {
   return miss.size ? [`src/zhtable.js lacks ${miss.size} character(s) the text now uses (${[...miss].slice(0, 20).join('')}): run node hd2d-mvp/tools/zh_hant_table.mjs`] : [];
 }
 
+// D.officers[id].hp, D?.officers?.[id]?.hp, data().officers[id].hp, G.data().officers[id].hp; not g.officers[id].hp (current 体力).
+const TEMPLATE_HP = /(?:\bD|\bdata\(\))\??\.officers(?:\?\.)?\[[^\]\n]*\]\??\.hp\b/g;
+export function checkTemplateHp(srcDir, allow = ALLOW_TEMPLATE_HP) {
+  const errors = [], seen = new Set();
+  for (const rel of listJs(srcDir)) {
+    if (rel === 'core/game.js') continue;
+    const lines = strip(readFileSync(join(srcDir, rel), 'utf8')).split('\n');
+    lines.forEach((l, i) => {
+      if (!TEMPLATE_HP.test(l)) return; TEMPLATE_HP.lastIndex = 0;
+      const key = `${rel}:${i + 1}`;
+      if (allow.has(key)) seen.add(key); else errors.push(`template 体力 read: ${key} (read the cap through maxHp(o) from core/game.js)`);
+    });
+  }
+  for (const key of allow.keys()) if (!seen.has(key)) errors.push(`stale ALLOW_TEMPLATE_HP entry (read is gone, delete it): ${key}`);
+  return errors;
+}
+
 export function runAll(mvp = MVP) {
-  const files = readModules(join(mvp, 'src'));
+  const src = join(mvp, 'src'), root = resolve(mvp, '..');
+  const files = readModules(src);
   const dyn = [...files].flatMap(([f, m]) => m.dynamics.map((d) => `${f} -> ${d}`));
-  return { errors: [...checkImports(files, ALLOW_CYCLES, ALLOW_CORE, join(mvp, 'src')), ...checkWebp(mvp), ...checkMirror(mvp)], modules: files.size, dynamics: dyn };
+  const errors = [
+    ...checkImports(files, ALLOW_CYCLES, ALLOW_CORE, src),
+    ...checkTemplateHp(src),
+    ...checkWebp(mvp),
+    ...(mirrorTools ? mirrorTools.checkMirror(mvp) : []),
+    ...checkThanks(root),
+    ...checkDocRefs(root),
+  ];
+  return { errors, modules: files.size, dynamics: dyn };
 }
 
 if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
@@ -171,6 +183,6 @@ if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToP
   errors.push(...(await checkZhHant()));
   if (process.argv.includes('--dynamic')) console.log(`dynamic imports (not edges):\n  ${dynamics.join('\n  ')}`);
   if (errors.length) { console.error(`static_check: ${errors.length} violation(s)\n${errors.map((e) => `  ✗ ${e}`).join('\n')}`); process.exit(1); }
-  console.log(`static_check ok: ${modules} modules, ${dynamics.length} dynamic imports, build and mirror hooks hit.`);
-  console.log('Not re-checked here: dock command completeness (tests/dockcommands.test.mjs, browser) and background color-mix() (tests/csscompat.test.mjs, pure Node: run it when touching *.css).');
+  console.log(`static_check ok: ${modules} modules, ${dynamics.length} dynamic imports, build hooks hit${mirrorTools ? ', mirror hooks hit' : ''}, no template 体力 read.`);
+  console.log('Not re-checked here: dock command completeness (tests/dockcommands.test.mjs, browser) and the Chromium 101 floor: color-mix(), :has(), @container (tests/csscompat.test.mjs, pure Node: run it when touching *.css or selectors).');
 }

@@ -6,6 +6,7 @@
 // the bright, clean green land, azure sea and white castles that made the FC map readable.
 // One set of uniforms (U) drives every patched material, so a month change is one tween.
 import * as THREE from 'three';
+import { t } from './core/i18n.js';
 
 const SAND_LEAF_REF_SCALE = [2.1, 1.45, 1.45]; // darken and cool leaves after their trunk test; autumn and snow retain their own colours
 const col = (h) => new THREE.Color(h);
@@ -64,9 +65,12 @@ export const MONTHS = [
 ];
 // The dark table round the sand-table board leans toward the season, with the UI's colours (ui.css body[data-season]); one per season.
 export const SEASON_TABLE = ['#141c0e', '#0c1a1c', '#201006', '#141a24'];
-export const MONTH_NAMES = ['孟春', '仲春', '季春', '孟夏', '仲夏', '季夏', '孟秋', '仲秋', '季秋', '孟冬', '仲冬', '季冬'];
-export const SEASON_OF = (m) => '春夏秋冬'[Math.floor(m / 3)];
-export const WEATHER_OF = (m) => { const s = MONTHS[m]; return s.snowfall > 0.3 ? '雪' : s.rain > 0.6 ? (s.thunder > 0.5 ? '雷雨' : '雨') : s.rain > 0 ? '小雨' : s.petals > 0.4 ? '花' : s.fall > 0.5 ? '落叶' : '晴'; };
+// The months' names (孟春 … 季冬), the season and the month's weather as the HUD shows them, read when shown (ui.month.*,
+// ui.season.*, ui.weather.*): MONTH_NAMES[m] is a getter.
+const SEASONS = ['spring', 'summer', 'autumn', 'winter'], PART = ['early', 'mid', 'late'];
+export const MONTH_NAMES = Object.freeze(Array.from({ length: 12 }, (_, m) => m).reduce((a, m) => Object.defineProperty(a, m, { enumerable: true, get: () => t(`ui.month.${PART[m % 3]}_${SEASONS[Math.floor(m / 3)]}`) }), []));
+export const SEASON_OF = (m) => t(`ui.season.${SEASONS[Math.floor(m / 3)]}`);
+export const WEATHER_OF = (m) => { const s = MONTHS[m]; return t(`ui.weather.${s.snowfall > 0.3 ? 'snow' : s.rain > 0.6 ? (s.thunder > 0.5 ? 'storm' : 'rain') : s.rain > 0 ? 'drizzle' : s.petals > 0.4 ? 'blossom' : s.fall > 0.5 ? 'leaves' : 'clear'}`); };
 
 // Light per preset: key sun (colour, intensity, direction), cool back light, sky dome / ground bounce,
 // fog, and the sky gradient behind the board (top, upper, horizon, below).
@@ -135,7 +139,7 @@ float s_bayer(vec2 p) { vec2 q = mod(floor(p), 4.); int i = int(q.x) + int(q.y) 
   float B[16] = float[16](0., 8., 2., 10., 12., 4., 14., 6., 3., 11., 1., 9., 15., 7., 13., 5.); return (B[i] + .5) / 16.; }
 float s_snow(vec3 w, float rag) { float l = uSnowLat + uSnowFar * smoothstep(42., 44., uSnowLat); return smoothstep(l - .45, l + .45, s_lat(w) + max(0., w.y - .3) * uSnowH + (rag - .5) * 1.5); }
 vec3 s_ramp(vec3 c[5], float t) { t = clamp(t, 0., 1.) * 4.; int i = int(min(t, 3.)); return mix(c[i], c[i + 1], t - float(i)); }
-vec3 s_snowCol(float lum) { return mix(vec3(.62, .70, .80), vec3(.97, .98, 1.), clamp(lum * 2.2 + .25, 0., 1.)); }
+vec3 s_snowCol(float lum) { return mix(vec3(.52, .61, .74), vec3(.84, .88, .93), clamp(lum * 1.9 + .2, 0., 1.)); }
 // The dither step a snow edge is cut at: per texel on the strategy map, a clean edge on a calm board.
 float s_cut(vec2 p, float lo, float span) { return mix(s_bayer(p) * span + lo, lo + span * .5, uCalm); }
 vec3 s_quiet(vec3 c, float k) { float l = dot(c, vec3(.2126, .7152, .0722)); return mix(c, vec3(l), k * uCalm); }
@@ -143,7 +147,7 @@ vec3 s_quiet(vec3 c, float k) { float l = dot(c, vec3(.2126, .7152, .0722)); ret
 float s_stage(vec3 w) {
   if (uStage.z <= uStage.x) return 1.;
   float d = max(max(uStage.x - w.x, w.x - uStage.z), max(uStage.y - w.z, w.z - uStage.w));
-  return d <= 0. ? 1. : mix(1., max(.15, .27 - max(0., d - 1.) * .03), smoothstep(0., .35, d));
+  return d <= 0. ? 1. : mix(1., max(.58, .94 - d * .045), smoothstep(0., 2.2, d));
 }
 // The war map's ground under the month (calm): grass keeps an olive cast, so a plain still reads as a plain
 // beside sand and rock in autumn and winter.
@@ -278,9 +282,9 @@ export function seasonalWater(material, place) {
   return patch(material, 'water', place, '', `
     float ice = smoothstep(.4, .7, s_snow(vWP + vec3(0., .4, 0.), .5));
     ${LUM}
-    vec3 iceCol = mix(mix(vec3(.55, .68, .78), vec3(.86, .92, .96), clamp(lum * 3., 0., 1.)), mix(vec3(.11, .21, .33), vec3(.28, .4, .54), clamp(lum * 3., 0., 1.)), uCalm); // calm: steel-blue ice, apart from the snow
+    vec3 iceCol = mix(mix(vec3(.04, .09, .16), vec3(.14, .22, .32), clamp(lum * 2.4, 0., 1.)), mix(vec3(.07, .14, .24), vec3(.18, .28, .40), clamp(lum * 3., 0., 1.)), uCalm); // linear-space deep glacier slate-ice under winter sun (V-09)
     diffuseColor.rgb = mix(diffuseColor.rgb, iceCol, ice) * s_stage(vWP);
-    diffuseColor.a = mix(diffuseColor.a, .97, ice);`);
+    diffuseColor.a = mix(diffuseColor.a, .94, ice);`);
 }
 // The sand-table board (sandtable.js) keeps its painted colours: a month tints them by how far its palette has
 // moved from 季春's, the month the board was painted in (mid tones of each ramp).
@@ -295,8 +299,8 @@ export function seasonalPiece(material, kind) {
     vec3 c = diffuseColor.rgb;
     float seed = s_hash(floor(vTree.xz * 37.));
     if (uBroad > .5) {
-      // Leaves (olive-to-green texels, not the trunk): the month's leaf for this tree; far from 季春 (autumn red and
-      // gold, blossom) the crown takes that colour outright at the texel's brightness.
+      // Leaves (olive-to-green texels, not the trunk): the month's leaf for this tree; far from the third month's (autumn red
+      // and gold, blossom) the crown takes that colour outright at the texel's brightness.
       vec3 now = s_leaf(.5, seed, vTree);
       float away = clamp(length(now - uRefL) * 3., 0., 1.), lr = dot(uRefL, vec3(.2126, .7152, .0722));
       vec3 leaf = mix(c * clamp(sqrt(now / uRefL), .5, 1.8), lum / lr * now * (1. + .45 * uAutumn), away); // autumn crowns glow
@@ -305,8 +309,10 @@ export function seasonalPiece(material, kind) {
     }
     if (uPine > .5) c = mix(c, c * vec3(.86, .92, .96), uBare * .5);
     c = max(mix(vec3(dot(c, vec3(.2126, .7152, .0722))), c, 1.3), 0.); // the board's fuller colour
-    float cover = s_snow(uBroad + uPine > .5 && uRange < .5 ? vTree : vWP, s_noise(vWP.xz * 9.) * .6 + seed * .4) * smoothstep(.3, .75, vWNs.y);
-    c = mix(c, s_snowCol(lum + .2) * .96, smoothstep(.4, .72, cover));
+    float snowRaw = s_snow(uBroad + uPine > .5 && uRange < .5 ? vTree : vWP, s_noise(vWP.xz * 9.) * .6 + seed * .4);
+    float cover = snowRaw * smoothstep(.05, .95, vWNs.y);
+    c = mix(c, c * vec3(.84, .91, 1.0) + vec3(.05, .07, .10), smoothstep(.15, .75, snowRaw) * .32);
+    c = mix(c, s_snowCol(lum + .06) * .84, smoothstep(.22, .92, cover) * .56);
     diffuseColor.rgb = c;`, { uniforms: { uBroad: { value: broad }, uPine: { value: pine }, uRange: { value: range }, uRefL: { value: SAND_REF.leaf } } });
 }
 // Battle ground tiles (diorama.js buildTerrain): grass and forest floor take the month's ramps by their

@@ -9,7 +9,7 @@ import { PHONE } from './phone.js';
 import * as THREE from 'three';
 import { CSS2DObject } from 'three/addons/renderers/CSS2DRenderer.js';
 import { unitTex, canvasTex, rng } from './pixel.js';
-import { backdrop, lightShafts, slash, sparkBurst, dustPuff, flare, flames, embers, glowTex, animate, skyLit, drop, release, shakeOffset } from './fx.js';
+import { backdrop, lightShafts, slash, sparkBurst, dustPuff, flare, flames, embers, glowTex, animate, skyLit, drop, release, shakeOffset, hazeBack } from './fx.js';
 import { seasonalize } from './seasons.js';
 import { seasonEnv } from './seasonenv.js';
 import { buildTerrain, dressBoard, azureWaterTex, vnoise } from './diorama.js';
@@ -17,6 +17,7 @@ import { loadTacticalGround, tacticalGround, fieldOf, bakeGround, groundMesh, wa
 import { GW, GH } from './core/tactical.js';
 import { genericArt } from './core/pack.js';
 import { blastRig } from './blastfx.js';
+import { t } from './core/i18n.js';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const ease = (k) => k * k * (3 - 2 * k);
@@ -61,6 +62,7 @@ function troopLit(material, texel, face, line) {
   const sky = material.onBeforeCompile, u = { uTexel: { value: texel }, uFace: { value: face }, uFoot: { value: 0.72 }, uRim: { value: new THREE.Color('#ffc87a').multiplyScalar(0.22) },
     uLine: { value: new THREE.Color(line || '#000000') }, uLineK: { value: line ? 1 : 0 } };
   material.userData.u = u;
+  material.customProgramCacheKey = () => `troopLit-v1-${line ? 'line' : 'plain'}`;
   material.onBeforeCompile = (s, r) => {
     sky(s, r);
     Object.assign(s.uniforms, u);
@@ -84,7 +86,8 @@ function troopLit(material, texel, face, line) {
 
 export function createTacticalView(T, sprites) {
   const scene = new THREE.Scene();
-  scene.fog = new THREE.Fog('#d9c6a6', 26, 70);
+  const FOG = { near: 26, far: 70, dist: 25 }; // tuned for the 16:10 framing, the camera up to 25 from the field; update() moves the band back with it
+  scene.fog = new THREE.Fog('#d9c6a6', FOG.near, FOG.far);
   const camera = new THREE.PerspectiveCamera(30, 1, 0.3, 160);
   const sun = new THREE.DirectionalLight('#ffd49c', 2.9); sun.position.copy(SUN); sun.castShadow = true;
   sun.shadow.mapSize.set(4096, 4096); Object.assign(sun.shadow.camera, { left: -18, right: 18, top: 14, bottom: -14, far: 60 });
@@ -96,10 +99,20 @@ export function createTacticalView(T, sprites) {
   // The war's month and place (setPlace): light, sky and weather here, the ground recoloured in ground().
   const env = seasonEnv(scene, { sun, back: rim, hemi, sunK: 0.8, hemiK: 0.95, snowH: 0.6, patch: 0.3, ring: [64, 3] });
   env.backdrop(sky);
-  const blast = blastRig(scene); // 爆炎 (src/blastfx.js), made once and compiled with each field
+  const paceAnim = (ms, f, done) => (held ? animate : tween)(ms, f, done);
+  const blast = blastRig(scene, { anim: paceAnim }); // 爆炎 (src/blastfx.js), pause-safe clock (E-08)
   let where = { month: 2, city: 12 }, place = env.set(where), loading = loadTacticalGround(2, 12).catch(() => null);
 
   let set = null, units = new Map(), battle = null, time = 0, shake = 0, speed = 1, shift = 0, shiftX = 0, fit = 1, billboards = [], corpses = [], water = null, cellH = () => H0;
+  // held: the 白兵 is paused (D204). A blow's effects (its damage number, sparks, slash, flames, dust) and the men still springing
+  // back to their places stop where they are and go on once it resumes, so a paused field stands still at any speed; the men's
+  // idle loops play on as before. The effects run on this view's own clock (tween, advanced in update()), which stops while the
+  // field is held and while another scene is up; flush() plays them out at once when the field is left for a 单挑 or rebuilt,
+  // so none is left to come back on return (Codex R5).
+  let held = false, tweens = [];
+  const tween = (ms, f, done) => new Promise((res) => { f(0); tweens.push({ t: 0, ms, f, done, res }); });
+  const runTweens = (dt) => { tweens = tweens.filter((w) => { w.t += dt * 1000; const k = Math.min(1, w.t / w.ms); w.f(k); if (k < 1) return true; w.done?.(); w.res(); return false; }); };
+  const flush = () => { const all = tweens; tweens = []; for (const w of all) { w.f(1); w.done?.(); w.res(); } };
   const edge = new THREE.Vector3(), camGoal = new THREE.Vector3(), shakeV = new THREE.Vector3(); // scratch for update(), which runs every frame
   const inset = { top: 0, bottom: 0, left: 0, right: 0 }; // screen pixels the HUD covers at the top and bottom (and, on a phone, by the sides)
   const cam = { pos: new THREE.Vector3(0, 16, 16), look: new THREE.Vector3(0, 0, 1.1), yaw: 0, dist: 21, baseDist: 21 };
@@ -203,7 +216,7 @@ export function createTacticalView(T, sprites) {
     water = null;
     if (map.some((row) => row.some((c) => c === 3 || c === 4))) {
       const wt = azureWaterTex().clone(); wt.needsUpdate = true; wt.repeat.set(GW / 2 + APRON, GH / 2 + APRON);
-      water = new THREE.Mesh(new THREE.PlaneGeometry(GW + APRON * 2, GH + APRON * 2), new THREE.MeshStandardMaterial({ map: wt, transparent: true, opacity: 0.88, roughness: 0.32, emissive: '#0a3a62', emissiveIntensity: 0.25 }));
+      water = new THREE.Mesh(new THREE.PlaneGeometry(GW + APRON * 2, GH + APRON * 2), new THREE.MeshStandardMaterial({ map: wt, transparent: true, opacity: 0.88, roughness: 0.85, metalness: 0.02, emissive: '#0a3a62', emissiveIntensity: 0.24 }));
       water.rotation.x = -Math.PI / 2; water.position.y = 0.26; water.receiveShadow = true; water.userData.water = true; set.add(water);
     }
     seasonalize(set, place);
@@ -228,7 +241,7 @@ export function createTacticalView(T, sprites) {
     if (set && sameField(b, looks)) {
       const gone = set.children.filter((o) => !laid.kids.has(o));
       for (const o of gone) { o.traverse((x) => x.isCSS2DObject && x.element.remove()); set.remove(o); }
-      units = new Map(); battle = b; marching.clear(); corpses = [];
+      units = new Map(); battle = b; marching.clear(); corpses = []; flush();
       { const t = performance.now(); for (const u of b.units) addUnit(u, looks[u.side]); performance.measure('tac:units', { start: t }); }
       release(gone, scene, Object.values(T));
       performance.measure('tac:build', { start: T0 });
@@ -236,7 +249,7 @@ export function createTacticalView(T, sprites) {
     }
     const old = set;
     if (set) { set.traverse((o) => o.isCSS2DObject && o.element.remove()); scene.remove(set); }
-    set = new THREE.Group(); scene.add(set); units = new Map(); battle = b; marching.clear(); corpses = [];
+    set = new THREE.Group(); scene.add(set); units = new Map(); battle = b; marching.clear(); corpses = []; flush();
     ground(b);
     performance.measure('tac:ground', { start: T0 });
     // edge banners mark each side's retreat edge
@@ -354,10 +367,10 @@ export function createTacticalView(T, sprites) {
     }
   }
   // The tactic badges on a unit's tag (暴力倾向@devblog, 2026-11-13): one character over the troop chip for each effect that
-  // works on it (core/tactical.js effects()), a hindrance in red; the general's 咒缚 carries the rounds left.
-  const FX_CHAR = { bind: '缚', xbow: '弩', fire: '火', morale: '气' };
+  // works on it (core/tactical.js effects()), a hindrance in red; the general's 咒缚 carries the rounds left. The character is
+  // tactical.fx_<id>_char, the one the cards and tactic buttons wear (tacticalhud.js).
   const badges = (u) => { const l = battle.effects(u.side).filter((e) => e.on === 'all' || e.on === u.kind);
-    return l.length ? `<span class="fxs">${l.map((e) => `<b class="fx-${e.id}${e.bad ? ' bad' : ''}"${e.bad ? ` data-n="${e.n}"` : ''}>${FX_CHAR[e.id]}</b>`).join('')}</span>` : ''; };
+    return l.length ? `<span class="fxs">${l.map((e) => `<b class="fx-${e.id}${e.bad ? ' bad' : ''}"${e.bad ? ` data-n="${e.n}"` : ''}>${t(`tactical.fx_${e.id}_char`)}</b>`).join('')}</span>` : ''; };
   // Every tag again: a tactic took, a round ended (the counters tick down) or a 单挑 is over.
   function retag() { for (const [u, v] of units) if (v.g.visible && !u.dead && !u.out) tag(u); }
   function tag(u) {
@@ -366,7 +379,7 @@ export function createTacticalView(T, sprites) {
     if (u.kind === 'gen') {
       // his 体力 with the capture gate on the bar; under it the bar turns gold (可擒 / 危)
       const gate = battle.captureGate(u.side), low = gate != null && S.hp < gate, hp = Math.max(0, S.hp);
-      v.el.innerHTML = `<i class="sb${low ? ' low' : ''}" style="--w:${hp}%;${gate != null ? `--gate:${gate}%` : ''}" data-n="${hp}${low ? (u.side === battle.human ? ' 危' : ' 可擒') : ''}">${gate != null ? '<u></u>' : ''}${badges(u)}</i>`;
+      v.el.innerHTML = `<i class="sb${low ? ' low' : ''}" style="--w:${hp}%;${gate != null ? `--gate:${gate}%` : ''}" data-n="${hp}${low ? t(u.side === battle.human ? 'tactical.tag_danger' : 'tactical.tag_capturable') : ''}">${gate != null ? '<u></u>' : ''}${badges(u)}</i>`;
       return;
     }
     // A squad holds at most 100 men (core/tactical.js splits ceil(N/100) ways), so the bar is out of 100.
@@ -392,10 +405,18 @@ export function createTacticalView(T, sprites) {
   function popup(text, at, cls) {
     const el = document.createElement('div'); el.className = `dmg ${cls}`; el.textContent = text;
     const o = new CSS2DObject(el); o.position.copy(at); scene.add(o);
-    animate(d(1000), (k) => { o.position.y = at.y + k * 0.8; el.style.opacity = String(k < 0.65 ? 1 : (1 - k) / 0.35); }, () => scene.remove(o));
+    tween(d(1000), (k) => { o.position.y = at.y + k * 0.8; el.style.opacity = String(k < 0.65 ? 1 : (1 - k) / 0.35); }, () => { el.remove(); scene.remove(o); });
   }
   const posOf = (u) => units.get(u).g.position;
-  const flash = (u, k = 1.4) => { const v = units.get(u); v.body.traverse((m) => { if (m.material?.emissive) m.material.emissiveIntensity = k; }); setTimeout(() => v.body.traverse((m) => { if (m.material?.emissive) m.material.emissiveIntensity = m.userData.glow ?? 0; }), d(110)); };
+  const flash = (u, k = 1.4) => {
+    const v = units.get(u);
+    const id = (v.flashId = (v.flashId || 0) + 1);
+    v.body.traverse((m) => { if (m.material?.emissive) m.material.emissiveIntensity = k; });
+    paceAnim(d(110), () => {}, () => {
+      if (v.flashId !== id) return;
+      v.body.traverse((m) => { if (m.material?.emissive) m.material.emissiveIntensity = m.userData.glow ?? 0; });
+    });
+  };
   const worldOf = (M) => M.holder.getWorldPosition(new THREE.Vector3());
   const arrowGeo = new THREE.BoxGeometry(0.016, 0.016, 0.28), arrowMat = new THREE.MeshBasicMaterial({ color: '#e8dcbc' });
   const fireArrowMat = new THREE.MeshBasicMaterial({ color: '#ffb050' }), fireHeadMat = new THREE.SpriteMaterial({ map: glowTex, color: '#ffa040', transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, fog: false });
@@ -405,7 +426,7 @@ export function createTacticalView(T, sprites) {
     if (fire) { const head = new THREE.Sprite(fireHeadMat); head.position.z = 0.14; head.scale.setScalar(0.45); m.add(head); }
     set.add(m); const a = from.clone(), b = to.clone();
     const arc = 0.8 + a.distanceTo(b) * 0.12;
-    return animate(d(300), (k) => { m.position.lerpVectors(a, b, k); m.position.y += Math.sin(k * Math.PI) * arc; m.lookAt(b.x, m.position.y - (k - 0.5) * arc * 2, b.z); }, () => set.remove(m));
+    return (held ? animate : tween)(d(300), (k) => { m.position.lerpVectors(a, b, k); m.position.y += Math.sin(k * Math.PI) * arc; m.lookAt(b.x, m.position.y - (k - 0.5) * arc * 2, b.z); }, () => set.remove(m));
   }
   const clash = (p) => { focus.goal = p.clone(); focus.until = time + 1.6; };
   // The painted ground's height at (x, z): its relief rises over cellH's flat board height in places, and a mark
@@ -444,10 +465,11 @@ export function createTacticalView(T, sprites) {
         await marching.get(ev.u);
         const from = v.g.position.clone(), to = new THREE.Vector3(wx(ev.to[0]), cellH(ev.to[0], ev.to[1]), wz(ev.to[1]));
         turn(v, Math.sign(ev.to[0] - ev.from[0]), Math.sign(ev.to[1] - ev.from[1]));
-        if (ev.u.kind === 'cav' || ev.u.kind === 'gen') hooks.sfx?.('sfx-step');
+        const pan = Math.max(-0.45, Math.min(0.45, (ev.to[0] / (GW - 1) - 0.5) * 0.9));
+        if (ev.u.kind === 'cav' || ev.u.kind === 'gen') hooks.sfx?.('sfx-step', { pan });
         v.moving = true;
-        const step = animate(d(150), (k) => { v.g.position.lerpVectors(from, to, ease(k)); }).then(() => {
-          if (ev.u.kind === 'cav' && Math.random() < 0.3) dustPuff(scene, v.g.position.clone().setY(to.y + 0.15), 0.5);
+        const step = paceAnim(d(150), (k) => { v.g.position.lerpVectors(from, to, k); }).then(() => {
+          if (ev.u.kind === 'cav' && Math.random() < 0.3) dustPuff(scene, v.g.position.clone().setY(to.y + 0.15), 0.5, tween);
           if (marching.get(ev.u) === step) { marching.delete(ev.u); v.moving = false; }
         });
         marching.set(ev.u, step);
@@ -459,15 +481,15 @@ export function createTacticalView(T, sprites) {
         { const dx = ev.t.x - ev.u.x, dy = ev.t.y - ev.u.y; turn(v, Math.abs(dx) >= Math.abs(dy) ? Math.sign(dx) : 0, Math.abs(dy) > Math.abs(dx) ? Math.sign(dy) : 0); }
         clash(b);
         const land = () => {
-          flash(ev.t); sparkBurst(scene, b.clone().setY(b.y + 0.5), ev.kill ? 40 : 14, ev.fire ? '#ff9a40' : ev.ranged ? '#ffe8a0' : '#ffd070');
+          flash(ev.t); sparkBurst(scene, b.clone().setY(b.y + 0.5), ev.kill ? 40 : 14, ev.fire ? '#ff9a40' : ev.ranged ? '#ffe8a0' : '#ffd070', tween);
           // 火矢: the arrows set the struck squad alight for a moment
-          if (ev.fire) { const at = b.clone().setY(b.y + 0.7); flames(scene, at, '#ff9a50', { n: 6, spread: 0.35, h: 0.9, ms: d(800) }); embers(scene, at, 14, '#ff7a30', { spread: 0.35, rise: 1.4, size: 0.3, ms: d(800) }); }
+          if (ev.fire) { const at = b.clone().setY(b.y + 0.7); flames(scene, at, '#ff9a50', { n: 6, spread: 0.35, h: 0.9, ms: d(800) }, tween); embers(scene, at, 14, '#ff7a30', { spread: 0.35, rise: 1.4, size: 0.3, ms: d(800) }, tween); }
           popup(ev.dmg ? `-${ev.dmg}` : '0', b.clone().setY(b.y + 1.0), tv.look);
           reel(ev.t); tag(ev.t); hooks.update?.();
         };
         if (ev.ranged) {
           // Each archer looses his own arrow at a man of the target squad; the first to land is the hit.
-          hooks.sfx?.('sfx-select');
+          hooks.sfx?.('sfx-select', { pan: Math.max(-0.45, Math.min(0.45, (ev.u.x / (GW - 1) - 0.5) * 0.9)) });
           let landed = null;
           const targets = tv.alive.length ? tv.alive : [{ holder: tv.g }];
           await volley(v, v.men[0]?.meta?.clips.volley ? 'volley' : 'attack', (M) => {
@@ -475,27 +497,27 @@ export function createTacticalView(T, sprites) {
             const fly = arrow(worldOf(M).add(new THREE.Vector3(0.1 * M.face, 0.42, 0)), to, ev.fire);
             landed ??= fly;
           });
-          await landed; land(); hooks.sfx?.('sfx-volley-land'); // the original's 93 as the arrows reach them (bank14 $A744, D44)
+          await landed; land(); hooks.sfx?.('sfx-volley-land', { pan: Math.max(-0.5, Math.min(0.5, (ev.t.x / (GW - 1) - 0.5) * 0.9)) }); // the original's 93 as the arrows reach them (bank14 $A744, D44)
         } else {
           // The squad charges a third of the way in (the men trail it), strikes, then falls back to its cell.
           const mid = a.clone().lerp(b, ev.u.kind === 'cav' ? 0.5 : 0.36);
           v.moving = true;
-          const lunge = animate(d(200), (k) => v.g.position.lerpVectors(a, mid, ease(k)));
+          const lunge = paceAnim(d(200), (k) => v.g.position.lerpVectors(a, mid, ease(k)));
           await volley(v, 'attack');
           await lunge; v.moving = false;
-          slash(scene, b.clone().setY(b.y + 0.55), ev.u.side === 'd', ev.u.kind === 'gen' ? 1.5 : 0.9);
-          hooks.sfx?.('sfx-clash');
+          slash(scene, b.clone().setY(b.y + 0.55), ev.u.side === 'd', ev.u.kind === 'gen' ? 1.5 : 0.9, tween);
+          hooks.sfx?.('sfx-clash', { pan: Math.max(-0.5, Math.min(0.5, (ev.t.x / (GW - 1) - 0.5) * 0.9)) });
           land();
           // The fall back runs on while the blow's result plays, and counts as a step of this squad: whatever it does next
           // (a rider's second action rides on after a kill) starts from its cell once it is back there. Left untracked, a
           // step that began meanwhile was overwritten and the squad was drawn on the cell it had left (D38, 2026-11-10).
-          const back = animate(d(220), (k) => v.g.position.lerpVectors(mid, a, ease(k))).then(() => { if (marching.get(ev.u) === back) marching.delete(ev.u); });
+          const back = (held ? animate : tween)(d(220), (k) => v.g.position.lerpVectors(mid, a, ease(k))).then(() => { if (marching.get(ev.u) === back) marching.delete(ev.u); });
           marching.set(ev.u, back);
         }
+        if (ev.t.kind === 'gen' || ev.dmg >= 30 || ev.kill) shake = Math.max(shake, 0.12);
         if (ev.kill) await kill(ev.t);
-        else if (ev.spared) { popup('被俘!', posOf(ev.t).clone().setY(2.2), units.get(ev.t).look); await kill(ev.t, { fade: true }); } // 武将不战死
+        else if (ev.spared) { popup(t('tactical.pop_captured'), posOf(ev.t).clone().setY(2.2), units.get(ev.t).look); await kill(ev.t, { fade: true }); } // 武将不战死
         else await sleep(d(60));
-        if (ev.t.kind === 'gen' || ev.dmg >= 30) shake = 0.12;
         // he turned to strike; the original writes his facing back once the stroke is done (core/tactical.js faceOf), and
         // his 爆炎 flies that way, so the figure shows it again
         if (battle.faceOf) turn(v, ...battle.faceOf(ev.u));
@@ -508,6 +530,7 @@ export function createTacticalView(T, sprites) {
         v.moving = true;
         // A general is pursued at the rim (core/tactical.js pursue()): the HUD names it, the blow lands on him there and
         // his bar takes it before he goes, so the HP never changes after he has gone; a pursuit that kills him fells him.
+        // No sound: the original's pursuit plays none, the blow (off screen there) included (docs/review-assets/2026-11-26/pursuit-audio).
         if (p) {
           // on the cell he leaves from: the board's rim is the screen's edge, so the numbers stand a cell inward
           clash(posOf(ev.u));
@@ -515,22 +538,23 @@ export function createTacticalView(T, sprites) {
           await hooks.pursuit?.(ev);
           const at = posOf(ev.u).clone(); at.x -= dir * 0.9;
           if (p.hit) {
-            hooks.sfx?.('sfx-clash'); flash(ev.u, 1.8); sparkBurst(scene, posOf(ev.u).clone().setY(at.y + 0.5), 24, '#ffd070');
+            flash(ev.u, 1.8); sparkBurst(scene, posOf(ev.u).clone().setY(at.y + 0.5), 24, '#ffd070', tween);
             popup(`-${p.dmg}`, at.clone().setY(at.y + 1.0), `${v.look} heavy`); reel(ev.u); tag(ev.u); hooks.update?.(); shake = 0.12;
             await sleep(d(560));
-          } else { popup('脱身', at.clone().setY(at.y + 1.0), 'word'); await sleep(d(360)); }
+          } else { popup(t('tactical.pop_escaped'), at.clone().setY(at.y + 1.0), 'word'); await sleep(d(360)); }
           if (p.fell) {
-            if (p.fell !== 'dead') popup('被俘!', at.clone().setY(2.2), v.look);
+            if (p.fell !== 'dead') popup(t('tactical.pop_captured'), at.clone().setY(2.2), v.look);
             await kill(ev.u, { fade: p.fell !== 'dead' }); hooks.update?.(); break;
           }
           turn(v, dir); v.moving = true;
         }
         for (const M of v.alive) for (const m of mats(M)) m.transparent = true;
-        await animate(d(480), (k) => { v.g.position.x += dir * 0.045; for (const M of v.alive) { for (const m of mats(M)) m.opacity = 1 - k; M.blob.visible = k < 0.5; } });
+        const exitX0 = v.g.position.x;
+        await (held ? animate : tween)(d(480), (k) => { v.g.position.x = exitX0 + dir * 2.1 * ease(k); for (const M of v.alive) { for (const m of mats(M)) m.opacity = 1 - k; M.blob.visible = k < 0.5; } });
         hide(v); hooks.update?.(); break;
       }
       case 'tactic': await hooks.tactic?.(ev); await tacticFx(ev, hooks); retag(); break;
-      case 'capture': popup('被俘!', posOf(ev.u).clone().setY(2.2), units.get(ev.u).look); await kill(ev.u, { fade: true }); break;
+      case 'capture': popup(t('tactical.pop_captured'), posOf(ev.u).clone().setY(2.2), units.get(ev.u).look); await kill(ev.u, { fade: true }); break;
       case 'round': retag(); hooks.round?.(ev); await sleep(d(120)); break;
       // Back from a 单挑: the generals' bars take the HP the duel left them, and one slain or taken falls.
       case 'duelEnd': for (const s of ['a', 'd']) { const gu = battle.gen(s); tag(gu); if (gu.dead || gu.out) await kill(gu, { fade: battle.side[s].fate !== 'dead' }); } hooks.update?.(); break;
@@ -541,10 +565,10 @@ export function createTacticalView(T, sprites) {
   function hide(v) { v.g.visible = false; v.g.traverse((o) => o.isCSS2DObject && (o.visible = false)); }
   // The rest of the squad goes down a beat apart and stays on the field; a captive general is led off (fades).
   async function kill(u, { fade = false } = {}) {
-    const v = units.get(u); dustPuff(scene, v.g.position.clone().setY(v.g.position.y + 0.2), u.kind === 'gen' ? 1.4 : 0.8);
+    const v = units.get(u); dustPuff(scene, v.g.position.clone().setY(v.g.position.y + 0.2), u.kind === 'gen' ? 1.4 : 0.8, tween);
     if (fade) {
       for (const M of v.men) for (const m of mats(M)) m.transparent = true;
-      await animate(d(320), (k) => { for (const M of v.men) { for (const m of mats(M)) m.opacity = 1 - k; M.blob.visible = false; } });
+      await (held ? animate : tween)(d(320), (k) => { for (const M of v.men) { for (const m of mats(M)) m.opacity = 1 - k; M.blob.visible = false; } });
     } else await Promise.all([...v.alive].map((M, i) => fall(v, M, i * 70 + Math.random() * 60)));
     hide(v);
   }
@@ -575,7 +599,9 @@ export function createTacticalView(T, sprites) {
       if (!ev.center) { await blast.play({ from, to, d, dud: true }); return; }
       clash(to);
       await blast.play({ from, to, d, shake: (k) => { shake = Math.max(shake, k); },
-        onBurst: () => { hooks.sfx?.('sfx-blast'); for (const h of ev.hits) { popup(`-${h.dmg}`, posOf(h.u).clone().setY(1.2), units.get(h.u).look); flash(h.u); reel(h.u); tag(h.u); if (h.u.dead || h.u.out) kill(h.u, { fade: h.u.kind === 'gen' && battle.side[h.u.side].fate !== 'dead' }); } } });
+        onBurst: () => {
+          for (const h of ev.hits) { popup(`-${h.dmg}`, posOf(h.u).clone().setY(1.2), units.get(h.u).look); flash(h.u); reel(h.u); tag(h.u); if (h.u.dead || h.u.out) kill(h.u, { fade: h.u.kind === 'gen' && battle.side[h.u.side].fate !== 'dead' }); }
+        } });
       await sleep(d(200));
     } else {
       const target = ev.id === 'bind' ? foe : own, p = posOf(target).clone();
@@ -587,7 +613,7 @@ export function createTacticalView(T, sprites) {
       if (ev.id === 'morale') for (const v of units.values()) if (v.g.visible && v.look === units.get(own).look) for (const M of v.alive) if (!M.busy) setTimeout(() => playClip(M, 'cheer'), d(Math.random() * 200));
       const ringM = new THREE.Mesh(new THREE.RingGeometry(0.2, 0.32, 32), new THREE.MeshBasicMaterial({ color: { bind: '#c070ff', xbow: '#7ad0ff', fire: '#ff8a30', morale: '#ffe070', taunt: '#ff5040' }[ev.id] || '#fff', transparent: true, blending: THREE.AdditiveBlending, depthWrite: false }));
       ringM.rotation.x = -Math.PI / 2; ringM.position.copy(p).setY(p.y + 0.05); set.add(ringM);
-      await animate(d(600), (k) => { ringM.scale.setScalar(1 + k * 5); ringM.material.opacity = 1 - k; }, () => drop(set, ringM));
+      await paceAnim(d(600), (k) => { ringM.scale.setScalar(1 + k * 5); ringM.material.opacity = 1 - k; }, () => drop(set, ringM));
     }
   }
 
@@ -595,11 +621,14 @@ export function createTacticalView(T, sprites) {
   return {
     scene, camera,
     build, play, tag, settle, aim,
+    busy: () => marching.size > 0, // a step or a fall back from a blow is still running (settle() waits for them)
     // The war this 白兵 belongs to: { month, city } (the battlefield's seat sets the latitude).
-    setPlace(p) { where = p; place = env.set(p); loading = loadTacticalGround(p.month, p.city).catch((e) => console.warn('白兵 ground', e)); },
+    setPlace(p) { where = p; place = env.set(p); loading = loadTacticalGround(p.month, p.city).catch((e) => console.warn('melee ground', e)); },
     // The painted field's materials for the place set last (build() falls back to tiles without them).
     ready() { return loading; },
     setSpeed(s) { speed = s; },
+    hold(on) { held = !!on; },
+    flush,
     setInsets(top = 0, bottom = 0, left = 0, right = 0) { Object.assign(inset, { top, bottom, left, right }); },
     update(dt) {
       time += dt; shake *= Math.pow(0.003, dt);
@@ -614,6 +643,8 @@ export function createTacticalView(T, sprites) {
       cam.pos.lerp(target, 1 - Math.exp(-dt * 3)); // eased by time, the same at 30 and 144 fps
       camera.position.copy(cam.pos);
       camera.lookAt(cam.look);
+      // A squarish window (a foldable's inner screen) sends the camera back to 32–40: the fog goes back as far, or it veils the board (D218).
+      hazeBack(scene.fog, FOG, cam.pos.distanceTo(cam.look) - FOG.dist);
       if (camera.view) camera.clearViewOffset();
       if (hud) {
         camera.updateMatrixWorld();
@@ -651,6 +682,7 @@ export function createTacticalView(T, sprites) {
       if (focus.goal && time > focus.until) focus.goal = null;
       focus.at.lerp(focus.goal || cam.look, 1 - Math.exp(-dt * 2.5));
       const cy = Math.cos(cam.yaw), sy = Math.sin(cam.yaw), lift = (dt * speed) / PACE;
+      if (!held) runTweens(dt);
       for (const v of units.values()) {
         if (!v.g.visible) continue;
         v.body.rotation.y = cam.yaw;
@@ -661,10 +693,10 @@ export function createTacticalView(T, sprites) {
         for (const M of v.alive) {
           M.off.x -= lx; M.off.z -= lz; M.off.y = 0;
           if (M.off.length() > 0.28) M.off.setLength(0.28);
-          M.off.multiplyScalar(Math.exp(-lift * M.k));
+          if (!held) M.off.multiplyScalar(Math.exp(-lift * M.k));
           M.holder.position.copy(M.base).add(M.off);
           M.proxy.rotation.y = SUN_YAW - cam.yaw; if (M.tv) M.tv.proxy.rotation.y = M.proxy.rotation.y;
-          const going = v.moving || M.off.lengthSq() > 0.0009;
+          const going = !held && (v.moving || M.off.lengthSq() > 0.0009);
           M.loop = going ? (v.moving || M.kind === 'gen' ? 'charge' : 'walk') : 'idle';
           runLoop(M, dt);
         }
@@ -680,5 +712,11 @@ export function createTacticalView(T, sprites) {
     ...(PHONE ? { dof() { const d = camera.position.distanceTo(focus.at) || 1; return { strength: 1.1, band: Math.min(0.7, Math.max(0.1, 6 / d)), far: 1 }; } } : {}),
     orbit(dx) { cam.yaw = Math.max(-0.35, Math.min(0.35, cam.yaw - dx * 0.004)); },
     zoom(dz) { cam.baseDist = cam.dist = Math.max(12, Math.min(30, cam.dist * (1 + dz * 0.001))); },
+    dispose() {
+      blast.clear(); flush();
+      scene.traverse((o) => { if (o.isCSS2DObject) o.element?.remove(); o.shadow?.dispose(); });
+      release([set, ...[...units.values()].map((v) => v.g), ...corpses.map((c) => c.plane), ...aimTiles], scene, Object.values(T));
+      if (scene.background?.isTexture) scene.background.dispose();
+    },
   };
 }

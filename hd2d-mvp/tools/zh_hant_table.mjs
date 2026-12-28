@@ -11,6 +11,7 @@ import { homedir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { makeConverter } from '../src/zh.js';
+import { readTables } from './i18n_build.mjs';
 
 const HERE = fileURLToPath(new URL('.', import.meta.url));
 export const MVP = resolve(HERE, '..');
@@ -26,12 +27,14 @@ export const ST_KEYS = join(HERE, 'zh_hant_st_keys.txt');
 const CJK = /[㐀-鿿豈-﫿]+/g;
 const strip = (s) => s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:'"`\\])\/\/[^\n]*/g, '$1');
 const walk = (d) => readdirSync(d, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(join(d, e.name)) : [join(d, e.name)]));
-// The text the game shows: src (code comments left out), the two pages, the game data and the shipped data packs. The 鸣谢
-// list (data/thanks.txt) is players' own names and is never converted.
+// The text the game shows: src (code comments left out), the two pages, the display tables (locales/zh-Hans/*.json: every
+// name the data holds as a symbol, and the messages), the game data and the shipped data packs (their own locales/ too). The
+// 鸣谢 list (data/thanks.txt) is players' own names and is never converted.
 export function shippedText() {
   const files = [
     ...walk(join(MVP, 'src')).filter((f) => /\.(js|css)$/.test(f) && !f.endsWith(`${sep}zhtable.js`)),
     join(MVP, 'index.html'), join(MVP, 'save-editor.html'),
+    ...walk(join(MVP, 'locales', 'zh-Hans')).filter((f) => f.endsWith('.json')),
     join(MVP, 'data', 'game-data.json'), join(MVP, 'data', 'base-map.json'),
     ...walk(join(MVP, 'mods')).filter((f) => f.endsWith('.json')),
   ];
@@ -94,9 +97,10 @@ async function build({ names }) {
   }
   for (const r of rs) for (const c of r) chars.add(c);
   const phrases = {};
-  // Every phrase the runs land on is kept, also one that converts as its characters do: it holds its place against a shorter
-  // or overlapping phrase, so the game segments a run exactly as here.
-  for (const k of [...used].sort()) phrases[k] = all.get(k);
+  // Every phrase the runs land on is kept, as is every explicit override. This preserves identity phrases even when a longer
+  // contextual override wins in the shipped text.
+  const kept = new Set([...used, ...Object.keys(over.phrases ?? {}).filter((k) => !k.startsWith('_'))]);
+  for (const k of [...kept].sort()) phrases[k] = all.get(k);
   const charMap = {};
   for (const c of [...chars].sort()) { const v = charOf(c); if (v !== c) charMap[c] = v; }
   const table = { chars: charMap, phrases };
@@ -110,7 +114,10 @@ async function build({ names }) {
   if (names) {
     const zh = makeConverter(table);
     const D = JSON.parse(readFileSync(join(MVP, 'data', 'game-data.json'), 'utf8'));
-    const list = [...D.officers.map((o) => ['武将', o.name, o.jp]), ...D.cities.map((c) => ['城', c.name]), ...D.equipment.map((e) => ['装备', e.name])];
+    // The data names things by key; their names are the display tables' (the original's Japanese names are the ja table's).
+    const { tables } = readTables(), nm = (l, ns, k) => tables[l][`${ns}.${k}`];
+    const list = [...D.officers.map((o) => ['武将', nm('zh-Hans', 'officer', o.key), nm('ja', 'officer', o.key)]), ...D.cities.map((c) => ['城', nm('zh-Hans', 'city', c.key)]),
+      ...D.equipment.map((e) => ['装备', nm('zh-Hans', 'equip', e.key)])];
     for (const [k, s, jp] of list) { const t = zh(s); if (t !== s) console.log(`${k}\t${s}\t${t}${jp ? `\t原版 ${jp}` : ''}`); }
   }
 }

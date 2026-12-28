@@ -11,7 +11,8 @@ const SRC = readFileSync(new URL('../src/app.js', import.meta.url), 'utf8');
 test('command() has a case for every dock command and for 快捷记录', () => {
   const tabs = Function(`return ${SRC.match(/^const TABS = (\{.*\});$/m)[1]}`)();
   const body = SRC.slice(SRC.indexOf('async function command(cid, act)'), SRC.indexOf('\nfunction troopsDialog('));
-  const missing = [...Object.values(tabs).flat(), '快捷记录'].filter((a) => !body.includes(`case '${a}':`));
+  // command() switches on each command's key (src/acts.js: 'develop', 'quick_save'), the ids TABS holds.
+  const missing = [...Object.values(tabs).flat(), 'quick_save'].filter((a) => !body.includes(`case '${a}':`));
   assert.deepEqual(missing, [], 'commands the dock offers but command() does not carry out');
 });
 
@@ -42,5 +43,23 @@ test('each 军 command opens its dialog or picker (刘备 in 并州, first month
 test('记录 opens the slot picker', async () => {
   await cmd(page, '城', '记录');
   await answered().catch(() => assert.fail('记录: nothing opened'));
+  await settle();
+});
+
+// 分兵's 清空 (82游戏电影圈的TONY老师@devblog #816): 补满's mirror sends all of one officer's men back to the reserve.
+test('分兵 清空 sends all of an officer\'s men to the reserve, 补满 brings them back', async () => {
+  const state = () => page.evaluate(() => { const { g } = window.__game, c = g.cities[g.factions[g.player].city], id = c.officers[0];
+    return { soldiers: g.officers[id].soldiers, reserve: c.reserve }; });
+  const before0 = await state();
+  assert.ok(before0.soldiers > 0, 'the first officer leads men to send back');
+  await cmd(page, '军', '分兵');
+  const row = page.locator('.shade .row').first();
+  await row.locator('button', { hasText: /^清空$/ }).click();
+  const cleared = await state();
+  assert.equal(cleared.soldiers, 0);
+  assert.equal(cleared.reserve, before0.reserve + before0.soldiers);
+  assert.equal(await row.locator('.val').textContent(), '0');
+  await row.locator('button', { hasText: /^补满$/ }).click();
+  assert.equal((await state()).soldiers, Math.min(1000, cleared.reserve));
   await settle();
 });

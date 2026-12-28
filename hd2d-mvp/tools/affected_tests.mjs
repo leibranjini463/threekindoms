@@ -44,12 +44,12 @@ export const APP_AREAS = [
   { tests: ['message'], re: /export function message|freshInput|keyName/ },
   { tests: ['phonetarget'], re: /commitguard|freshInput|fresh2|padPressed|\bGUARD\b|actPanel|nudgeTargets|pickOnMap/ },
   { tests: ['dockcommands', 'command'], re: /\bTABS\b|commandDock|async function command|runCommand|\bblocked\(|\bDESC\b|expedition|troopsDialog|cmdVignette|\bDOING\b|caption|\bspend\(/ },
-  { tests: ['scout'], re: /scoutCity|pickOnMap|pickCityMap|pickEnemyOfficer|cityKnown|scouted|'侦察'/ },
+  { tests: ['scout'], re: /scoutCity|pickOnMap|pickCityMap|pickEnemyOfficer|cityKnown|scouted|'scout'/ },
   { tests: ['repeat', 'batchui'], re: /runTimes|confirmRun|confirmCount|confirmBatch|lastWho|executor|\bbatch\b/ },
-  { tests: ['quick-save', 'quick-save-core', 'quick-save-war'], re: /quickSave|quickRecord|quickLoad|saveBlocked|writeRecord|pickSlot|recordItem|recordLabel|useRecordAction|restartWithRecord|loadRecord|LOAD_KEY|pendingLoad|SLOT_NAMES|recordLine|bookPips|markFreeSave/ },
+  { tests: ['quick-save', 'quick-save-core', 'quick-save-war'], re: /quickSave|quickRecord|quickLoad|saveBlocked|writeRecord|pickSlot|recordItem|recordLabel|useRecordAction|restartWithRecord|loadRecord|LOAD_KEY|pendingLoad|slotNo|recordLine|bookPips|markFreeSave/ },
   { tests: ['suspend', 'suspend-lock', 'quick-save-war'], re: /suspend|Suspend|resumeWar|leaveSuspend|withSuspendLock|peekSuspend|takeSuspend|dropSuspend|autoHeld|visibilitychange/ },
   { tests: ['hudlayout'], re: /placeStrategyHud|placeFly|hudWatch|visibleRect|keepClear|clearShift|toggleLogFold|strategyHudTop|\.topbar|\.dock|\.citypanel|\.endturn/ },
-  { tests: ['strategyhud'], re: /cityPanel|cityStats|cityKnown|toggleLogFold|addLog|toggleRoads|toggleTerritory|territoryOf|markTerritory|roster|standings|logfold|\bhud\(/ },
+  { tests: ['strategyhud'], re: /cityPanel|cityStats|cityKnown|toggleLogFold|addLog|toggleRoads|toggleTerritory|territoryOf|markTerritory|roster|officerCard|history-toggle|officerSheet|standings|logfold|\bhud\(/ },
   { tests: ['phonecitypanel'], re: /cityPanel|cityStats|officerSheet|roster|\.citypanel/ },
   { tests: ['phonetopbar', 'phonehelpbar'], re: /strategyHudTop|placeStrategyHud|\.topbar|\bhud\(|\bhelp\(/ },
   { tests: ['moods'], re: /showEvent|cineFlash|cutIn|duelStage|\bmood\b|MOODS|setFaces|\bface\(|portrait\(/ },
@@ -82,9 +82,10 @@ const areaWhen = (areas) => {
 };
 // Any change to ui.css: the tests that read its layout or its text (csscompat parses the stylesheets; the phone ones run at 667x360).
 const CSS_TESTS = ['csscompat', 'hudlayout', 'warcardfit', 'seasonui', 'sysmenu', 'titlelayout', 'strategyhud', 'phonecitypanel', 'phonetopbar',
-  'phonehelpbar', 'phonetactical', 'phone-input'];
+  'phonehelpbar', 'phonetactical', 'phone-input', 'shortwindowtactical'];
 const RULES = [
   { path: /^hd2d-mvp\/(tests\/game\.mjs|tools\/(headless\.mjs|serve\.py))$/, tests: ALL },
+  { path: /^hd2d-mvp\/data\/thanks\.txt$/, tests: ['ending', 'doccheck', 'staticcheck'] }, // read by the credits and tools/doc_check.mjs only
   { path: /^hd2d-mvp\/data\//, tests: ALL },
   { path: /^hd2d-mvp\/tests\/([\w-]+)\.test\.mjs$/, self: true },
   { path: /^hd2d-mvp\/src\/core\/field\.js$/, tests: ['qimen', 'tactical', 'war'], when: { warshop: CLICKPATH } },
@@ -103,7 +104,12 @@ const RULES = [
   { path: /^hd2d-mvp\/src\/(app|ui)\.js$/, tests: ['war', 'strategy', 'command'], ctx: true, when: { warshop: CLICKPATH, ...areaWhen(APP_AREAS) } },
   { path: /^hd2d-mvp\/src\/assets\.js$/, tests: ['war', 'strategy'], when: { warshop: /equip/i } },
   { path: /^hd2d-mvp\/assets\/ai\/icon\/equip\//, tests: ['warshop'] },
+  // The display tables are read by every screen, as the data are; their tools and the overseas regions' specs by the i18n test.
+  { path: /^hd2d-mvp\/locales\//, tests: ALL },
+  { path: /^hd2d-mvp\/tools\/(i18n_build|i18n_lint)\.mjs$/, tests: ['i18n'] },
+  { path: /^hd2d-mvp\/tools\/(regions\/|region_geo\.py$)/, tests: ['i18n', 'region-geo'] },
   { path: /^hd2d-mvp\/tools\/static_check\.mjs$/, tests: ['staticcheck'] },
+  { path: /^(AGENTS\.md|docs\/dev\/.+\.md|hd2d-mvp\/tools\/doc_check\.mjs)$/, tests: ['doccheck', 'staticcheck'] },
   { path: /^hd2d-mvp\/tools\/affected_tests\.mjs$/, tests: ['affectedtests', 'strategymodules'] },
   { path: /^hd2d-mvp\/desktop\/(main|preload|uiscale)\.js$/, tests: ['uiscale', 'desktopwindow'] },
   { path: /^hd2d-mvp\/desktop\/build-app\.mjs$/, tests: ['staticcheck', 'opensource-export'] },

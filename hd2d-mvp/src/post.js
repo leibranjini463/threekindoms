@@ -39,7 +39,7 @@ const Dof = {
     void main(){
       vec4 c0 = colAt(vUv);
       float cc = cocAt(vUv), reach = max(0., -cc), wsum = 1.;
-      // No blur (the 战术 overhead view, the stack off): every tap would land on this pixel and give back c0 and cc.
+      // No blur (the tactics overhead view, the stack off): every tap would land on this pixel and give back c0 and cc.
       if (radius <= 0.) { gl_FragColor = vec4(c0.rgb, fromDepth > .5 ? cc : 1.); return; }
       vec3 sum = c0.rgb;
       for (int i = -8; i <= 8; i++) {
@@ -138,17 +138,18 @@ export const PROFILES = {
               ao: 0.8, exposure: 1.0, contrast: 1.1, shadowTint: [0.0, 0.012, 0.03] },
   // The 战略地图 shares the war map's occlusion and cool shadows but is graded high-key: 0.1.1 playtesters
   // missed the FC map's bright green land and white castles, so it is lighter, cleaner and less vignetted.
-  strategy: { bloom: [0.24, 0.45, 0.9], dof: 1.8, band: 0.07, far: 1, warmth: 0.012, sat: 1.06, aberration: 0, grain: 0.005, vignette: 0.5,
-              ao: 0.75, exposure: 1.1, contrast: 1.05, shadowTint: [0.0, 0.01, 0.03] },
+  strategy: { bloom: [0.22, 0.45, 0.94], dof: 1.8, band: 0.07, far: 1, warmth: 0.012, sat: 1.05, aberration: 0, grain: 0.004, vignette: 0.46,
+              ao: 0.75, exposure: 1.04, contrast: 1.05, shadowTint: [0.0, 0.01, 0.032] },
   // Lit by the month like the 战略地图 (seasonenv.js), so graded a step brighter and cleaner than the old dusk.
   // A calm board (A2): a lighter AO, whose sampling speckles open ground; softer contrast. War-3d Task 9: a touch of warmth, bloom
   // and grain, a deeper vignette; the tilt-shift per zoom step comes from the view (warview.js dof).
-  war:      { bloom: [0.32, 0.5, 0.86], dof: 1.5, band: 0.09, far: 1.3, warmth: 0.03, sat: 1.0, aberration: 0, grain: 0.004, vignette: 0.8,
+  war:      { bloom: [0.30, 0.48, 0.88], dof: 1.4, band: 0.09, far: 1.25, warmth: 0.025, sat: 1.01, aberration: 0, grain: 0.004, vignette: 0.74,
               ao: 0.7, exposure: 1.0, contrast: 1.06, shadowTint: [0.0, 0.012, 0.03] },
   // The painted field (A2, as the war map): no grain, softer occlusion, the country sinking into a vignette.
-  skirmish: { bloom: [0.26, 0.45, 0.9], dof: 2.0, band: 0.08, warmth: 0.02, sat: 0.96, aberration: 0, grain: 0, vignette: 0.9,
-              ao: 0.7, exposure: 0.98, contrast: 1.08, shadowTint: [0.0, 0.012, 0.03] },
-  duel:     { bloom: [0.26, 0.45, 0.92], dof: 1.5, band: 0.1, warmth: 0.02, sat: 1.0, aberration: 0, grain: 0.006, vignette: 0.65 },
+  skirmish: { bloom: [0.26, 0.45, 0.9], dof: 1.9, band: 0.08, warmth: 0.02, sat: 0.98, aberration: 0, grain: 0, vignette: 0.86,
+              ao: 0.7, exposure: 0.99, contrast: 1.08, shadowTint: [0.0, 0.012, 0.03] },
+  duel:     { bloom: [0.32, 0.45, 0.86], dof: 1.4, band: 0.1, warmth: 0.025, sat: 1.04, aberration: 0, grain: 0.004, vignette: 0.72,
+              ao: 0.65, exposure: 1.0, contrast: 1.08, shadowTint: [0.0, 0.012, 0.032] },
 };
 
 // The shader's relative sharp band and ramp for a lens at a focus distance: bandWorld / rampWorld are depth in world units either side of
@@ -162,7 +163,7 @@ export const blurWeight = (z, focus, lens) => {
   return k * (c > 0 ? far : near);
 };
 
-export function createPost(renderer, scene, camera) {
+export function createPost(renderer, scene, camera, { direct = false } = {}) {
   // Quality preset (src/quality.js): ao 'auto' (half size on a Retina canvas) | 'half' | 'off'; msaa; shadowCap,
   // the largest shadow map a scene's sun may use.
   // dense: the screen has ≥1.5 device pixels per CSS pixel (quality.js), though the preset's pixel count may hold the canvas under
@@ -170,6 +171,20 @@ export function createPost(renderer, scene, camera) {
   // fullRatio: the canvas's pixel ratio before the preset's pixel count lowered it. The depth of field's radius is in canvas pixels, so a
   // canvas held under that ratio takes a radius as much smaller and the blur stays as wide on the screen as it was.
   const quality = { ao: 'auto', msaa: true, shadowCap: Infinity, dense: null, fullRatio: null };
+  // Each scene's sun keeps the map size it was built with unless the preset caps it; a resized map is rebuilt.
+  const capShadows = (s) => s?.traverse((o) => {
+    if (!o.isLight || !o.castShadow) return;
+    const size = Math.min(o.userData.shadowSize ??= o.shadow.mapSize.x, quality.shadowCap);
+    if (o.shadow.mapSize.x !== size) { o.shadow.mapSize.set(size, size); o.shadow.map?.dispose(); o.shadow.map = null; }
+  });
+  // Phones draw straight to the screen. Even the desktop's disabled stack copies the scene through full-size targets.
+  if (direct) return {
+    enabled: false,
+    setView(s, c) { scene = s; camera = c; capShadows(scene); },
+    setQuality(q) { quality.shadowCap = q.shadowCap; capShadows(scene); },
+    compile(s, c) { return renderer.compileAsync(s, c); },
+    render() { renderer.render(scene, camera); },
+  };
   const retina = () => quality.dense ?? renderer.getPixelRatio() >= 1.5;
   const composer = new EffectComposer(renderer, new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType }));
   // setSize takes device pixels, like every other target here; left at the renderer's ratio the composer would
@@ -224,12 +239,6 @@ export function createPost(renderer, scene, camera) {
     const { strength, far = 1, near = 1 } = lens, { range, ramp } = blurRange(lens, focusDist), held = quality.fullRatio ? Math.min(1, renderer.getPixelRatio() / quality.fullRatio) : 1;
     for (const p of [dofH, dofV]) { p.uniforms.radius.value = enabled ? strength * 3.2 * held : 0; p.uniforms.far.value = far; p.uniforms.near.value = near; p.uniforms.range.value = range; p.uniforms.ramp.value = ramp; }
   };
-  // Each scene's sun keeps the map size it was built with unless the preset caps it; a resized map is rebuilt.
-  const capShadows = (s) => s?.traverse((o) => {
-    if (!o.isLight || !o.castShadow) return;
-    const size = Math.min(o.userData.shadowSize ??= o.shadow.mapSize.x, quality.shadowCap);
-    if (o.shadow.mapSize.x !== size) { o.shadow.mapSize.set(size, size); o.shadow.map?.dispose(); o.shadow.map = null; }
-  });
   const api = {
     setProfile(name) {
       profile = PROFILES[name] || PROFILES.strategy;

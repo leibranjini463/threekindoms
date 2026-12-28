@@ -4,7 +4,10 @@
 // on the map without a list for the mouse, the keys and the pad keeping theirs.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { startGame, newCampaign, cmd } from './game.mjs';
+
+const PROFILES = JSON.parse(readFileSync(new URL('../locales/zh-Hans/officer_profile.json', import.meta.url), 'utf8'));
 
 let game, page;
 before(async () => { game = await startGame({ width: 1440, height: 900 }); page = await game.open(); await newCampaign(page, '孙策'); }, { timeout: 180000 });
@@ -30,8 +33,28 @@ test('the city panel gives 武将 and 正规军, and the 市集 keeps its prices
   const want = await page.evaluate(() => { const { g, G } = window.__game, c = g.cities[g.factions[g.player].city]; return { id: c.id, n: c.officers.length, troops: G.troopsOf(g, c) }; });
   await clickCity(want.id);
   const stat = (k) => page.locator(`.citypanel .stats > div[data-k="${k}"] b`).textContent();
-  assert.equal(Number(await stat('武将')), want.n);
-  assert.equal(Number(await stat('正规军')), want.troops);
+  assert.equal(Number(await stat('officers')), want.n);
+  assert.equal(Number(await stat('troops')), want.troops);
+  const growth = await page.evaluate(() => {
+    const { g, G } = window.__game, D = G.data();
+    return [...document.querySelectorAll('.citypanel .roster .off')].map((row) => {
+      const o = g.officers[Number(row.dataset.id)];
+      const exp = o.level >= 8
+        ? `${Math.floor(o.exp / 50)}（满级）`
+        : `${Math.floor(o.exp / 50)}／${D.rules.level_exp[o.level - 1] / 50}`;
+      return {
+        level: row.querySelector('.sub .lv')?.textContent,
+        exp: row.querySelector('.sub .exp')?.textContent,
+        wantLevel: `等级 ${o.level}`,
+        wantExp: `经验${exp}`,
+      };
+    });
+  });
+  assert.equal(growth.length, want.n);
+  for (const row of growth) {
+    assert.equal(row.level, row.wantLevel);
+    assert.equal(row.exp, row.wantExp);
+  }
   const facs = await page.locator('.citypanel .facs').textContent();
   assert.ok(!facs.includes('米价') && !facs.includes('米市'), facs);
   const market = await page.evaluate((id) => window.__game.G.data().cities[id].facilities.market, want.id);
@@ -40,7 +63,7 @@ test('the city panel gives 武将 and 正规军, and the 市集 keeps its prices
   const foe = await page.evaluate(() => { const { g, G } = window.__game; return g.cities.find((c) => c.faction !== g.player && c.faction !== G.NONE && c.officers.length).id; });
   await clickCity(foe);
   assert.equal(await page.locator('.citypanel .stats').count(), 0);
-  assert.match(await page.locator('.citypanel').textContent(), /使用「侦察」可查看详细情报/);
+  assert.match(await page.locator('.citypanel').textContent(), /需侦察/);
   // the hover tip keeps the same secret, and gives it once the city is scouted
   await page.evaluate((id) => window.__game.strategy.focusCity(id), foe); await page.waitForTimeout(2500);
   const at = await page.evaluate((id) => window.__game.strategy.screenOfCity(id), foe);
@@ -50,8 +73,106 @@ test('the city panel gives 武将 and 正规军, and the 市集 keeps its prices
   assert.ok(txt.includes('未侦察') && !/\d将/.test(txt), txt);
   await page.evaluate((id) => { const { g } = window.__game; (g.scouted ||= {})[id] = g.year * 12 + g.month; }, foe);
   await clickCity(foe);
-  assert.equal(Number(await stat('武将')), await page.evaluate((id) => window.__game.g.cities[id].officers.length, foe), 'a scouted rival gives 武将 too');
+  assert.equal(Number(await stat('officers')), await page.evaluate((id) => window.__game.g.cities[id].officers.length, foe), 'a scouted rival gives 武将 too');
   await clickCity(want.id);
+});
+
+test('an officer detail sheet draws the four abilities as a radar', async () => {
+  const own = await page.evaluate(() => window.__game.g.factions[window.__game.g.player].city);
+  await clickCity(own);
+  const id = await page.evaluate((cid) => window.__game.g.cities[cid].officers[0], own);
+  const hp = await page.evaluate((id) => window.__game.g.officers[id].hp, id);
+  await page.evaluate((id) => {
+    const { g, G, debug } = window.__game, o = g.officers[id];
+    o.hp = Math.min(20, Math.max(0, G.maxHp(o, id) - 1));
+    debug.hud();
+  }, id);
+  await page.locator(`.citypanel .roster .off[data-id="${id}"]`).click();
+  await page.waitForSelector('.shade .ocard svg.radar-chart');
+  try {
+    const r = await page.evaluate((id) => {
+      const svg = document.querySelector('.shade .ocard svg.radar-chart'), area = svg.querySelector('.radar-area'), line = svg.querySelector('.radar-line');
+      const { g, G } = window.__game, o = g.officers[id], gradient = svg.querySelector('linearGradient');
+      const expected = [
+        Math.min(1, G.maxHp(o, id) / 100), Math.min(1, o.war / 100),
+        Math.min(1, o.int / 100), Math.min(1, o.virtue / 100),
+      ];
+      return {
+        labels: [...svg.querySelectorAll('.radar-label')].map((e) => e.textContent),
+        values: area.dataset.values.split(',').map(Number),
+        expected, injured: o.hp < G.maxHp(o, id),
+        points: area.getAttribute('points').trim().split(/\s+/).map((p) => p.split(',').map(Number)),
+        linePoints: line.getAttribute('d').trim().split(/\s+L\s+/).length,
+        gradientId: gradient.id, fill: area.getAttribute('fill'),
+      };
+    }, id);
+    assert.deepEqual(r.labels, ['体力', '武力', '智力', '人德']);
+    assert.equal(r.points.length, 4);
+    assert.equal(r.linePoints, 4, 'the four corners are joined into one closed outline');
+    assert.ok(r.injured, 'the test officer is injured so 体力 cannot accidentally use current HP');
+    assert.ok(r.values.every((v) => v >= 0 && v <= 1), JSON.stringify(r.values));
+    assert.ok(r.values.every((v, i) => Math.abs(v - r.expected[i]) < 0.002), `the radar uses max HP, war, int and virtue: ${JSON.stringify({ values: r.values, expected: r.expected })}`);
+    const radial = r.points.map(([x, y]) => Math.hypot((x - 100) / 61, (y - 101) / 61));
+    assert.ok(radial.every((v, i) => Math.abs(v - r.values[i]) < 0.01), `the corners sit on the four actual values: ${JSON.stringify({ radial, values: r.values })}`);
+    assert.equal(r.fill, `url(#${r.gradientId})`);
+    assert.match(r.gradientId, new RegExp(`^radar-fill-${id}-\\d+$`), 'SVG gradient ids are unique per render');
+  } finally {
+    await page.getByRole('button', { name: '关闭', exact: true }).click();
+    await page.evaluate(({ id, hp }) => { window.__game.g.officers[id].hp = hp; window.__game.debug.hud(); }, { id, hp });
+  }
+});
+
+test('an officer card unfolds the biography in place, with the toggle\'s aria state', async () => {
+  const own = await page.evaluate(() => window.__game.g.factions[window.__game.g.player].city);
+  await clickCity(own);
+  const { id, key } = await page.evaluate((cid) => {
+    const { g, G } = window.__game, id = g.cities[cid].officers[0];
+    return { id, key: G.data().officers[id].key };
+  }, own);
+  await page.locator(`.citypanel .roster .off[data-id="${id}"]`).click();
+  await page.waitForSelector('.shade .ocard');
+  try {
+    const toggle = page.locator('.shade .history-toggle'), aside = page.locator(`.shade #officer-history-${id}`);
+    assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
+    assert.equal(await toggle.getAttribute('aria-controls'), `officer-history-${id}`);
+    assert.equal(await toggle.textContent(), '人物生平');
+    assert.equal(await aside.isHidden(), true);
+    assert.equal(await aside.getAttribute('aria-labelledby'), `officer-history-title-${id}`);
+    assert.equal(await page.locator(`#officer-history-title-${id}`).textContent(), '人物生平');
+    await toggle.click();
+    assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
+    assert.equal(await toggle.textContent(), '收起生平');
+    assert.equal(await aside.isVisible(), true);
+    assert.equal((await aside.locator('p').textContent()).trim(), PROFILES[`officer_profile.${key}`]);
+    await toggle.click();
+    assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
+    assert.equal(await toggle.textContent(), '人物生平');
+    assert.equal(await aside.isHidden(), true);
+  } finally {
+    await page.getByRole('button', { name: '关闭', exact: true }).click();
+    await page.waitForFunction(() => !document.querySelector('.shade .ocard'));
+  }
+});
+
+test('roster experience shows the next threshold at level 7 and max only at level 8', async () => {
+  const own = await page.evaluate(() => window.__game.g.factions[window.__game.g.player].city);
+  await clickCity(own);
+  const id = await page.evaluate((cid) => window.__game.g.cities[cid].officers[0], own);
+  const was = await page.evaluate((id) => { const o = window.__game.g.officers[id]; return { level: o.level, exp: o.exp }; }, id);
+  try {
+    const exp = async (level, value) => {
+      await page.evaluate(({ id, level, value }) => {
+        Object.assign(window.__game.g.officers[id], { level, exp: value });
+        window.__game.debug.hud();
+      }, { id, level, value });
+      await page.waitForTimeout(50);
+      return page.locator(`.citypanel .roster .off[data-id="${id}"] .sub .exp`).textContent();
+    };
+    assert.equal(await exp(7, 10000), '经验200／300');
+    assert.equal(await exp(8, 20000), '经验400（满级）');
+  } finally {
+    await page.evaluate(({ id, was }) => { Object.assign(window.__game.g.officers[id], was); window.__game.debug.hud(); }, { id, was });
+  }
 });
 
 test('the standings sit over the log, which folds to its newest line and is remembered folded', async () => {
